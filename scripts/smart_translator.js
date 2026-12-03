@@ -293,6 +293,19 @@ Balas HANYA dalam format JSON Array murni: [{"id": 0, "text": "..."}]`;
  * ENGINE 2: Free Cloud LLM API (Gemini 2.5 Flash Free Tier dengan Multi-Key Rotation)
  */
 /**
+ * Cooldown Guard per API Key agar tidak spam menabrak limit 429/403/400
+ */
+const keyCooldownMap = new Map();
+function isKeyOnCooldown(apiKey) {
+  const until = keyCooldownMap.get(apiKey) || 0;
+  return Date.now() < until;
+}
+function markKeyCooldown(apiKey, status) {
+  const durationMs = (status === 400 || status === 403) ? 15 * 60 * 1000 : 60 * 1000;
+  keyCooldownMap.set(apiKey, Date.now() + durationMs);
+}
+
+/**
  * ENGINE 2: Gemini API Multi-Key Auto-Rotation (gemini-3.5-flash-lite)
  */
 let geminiKeyCursor = 0;
@@ -315,6 +328,7 @@ ${JSON.stringify(payload)}`;
   for (let attempt = 0; attempt < keys.length; attempt++) {
     const apiKey = keys[geminiKeyCursor % keys.length];
     geminiKeyCursor++;
+    if (isKeyOnCooldown(apiKey)) continue;
     try {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -332,7 +346,10 @@ ${JSON.stringify(payload)}`;
         }
       );
 
-      if (!res.ok) continue;
+      if (!res.ok) {
+        markKeyCooldown(apiKey, res.status);
+        continue;
+      }
       const data = await res.json();
       const textOut = data?.candidates?.[0]?.content?.parts?.[0]?.text;
       if (!textOut) continue;
@@ -342,7 +359,7 @@ ${JSON.stringify(payload)}`;
       if (!Array.isArray(arr) || arr.length !== linesBatch.length) continue;
       return arr.map((item, i) => String(item.text || linesBatch[i]));
     } catch {
-      // Lanjut rotasi ke key berikutnya
+      markKeyCooldown(apiKey, 503);
     }
   }
   return null;
@@ -368,6 +385,7 @@ Balas HANYA JSON Array murni: [{"id":0,"text":"..."}].`;
   for (let attempt = 0; attempt < keys.length; attempt++) {
     const apiKey = keys[groqKeyCursor % keys.length];
     groqKeyCursor++;
+    if (isKeyOnCooldown(apiKey)) continue;
     try {
       const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
@@ -386,7 +404,10 @@ Balas HANYA JSON Array murni: [{"id":0,"text":"..."}].`;
         signal: AbortSignal.timeout(20000),
       });
 
-      if (!res.ok) continue;
+      if (!res.ok) {
+        markKeyCooldown(apiKey, res.status);
+        continue;
+      }
       const data = await res.json();
       const rawText = String(data?.choices?.[0]?.message?.content || '').trim();
       if (!rawText) continue;
@@ -548,6 +569,11 @@ async function translateSubtitleContent(rawContent, options = {}) {
           activeEngine = 'unlimited_gtx_fansub_polisher';
         }
       }
+    }
+
+    // Pacing delay 1.2s antar batch agar tidak memicu burst/rate-limit RPM pada API key
+    if (b + batchSize < dialogueEntries.length) {
+      await new Promise((r) => setTimeout(r, 1200));
     }
 
     for (let j = 0; j < chunk.length; j++) {
