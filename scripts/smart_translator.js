@@ -241,55 +241,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 // ==============================================================================
 
 /**
- * ENGINE 1: Local GPU Ollama (Vast.ai) — 100% Unlimited Tanpa API Key
- */
-async function tryTranslateWithOllama(linesBatch, persona, contextPrev = []) {
-  const ollamaHost = process.env.OLLAMA_HOST || 'http://127.0.0.1:11434';
-  const ollamaModel = process.env.OLLAMA_MODEL || 'qwen2.5:7b-instruct';
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 18000);
-
-  try {
-    const payload = linesBatch.map((text, idx) => ({ id: idx, text }));
-    const prompt = `${getPersonaInstruction(persona)}
-Terjemahkan array dialog subtitle berikut dari Bahasa Inggris ke Bahasa Indonesia yang natural dan tidak kaku.
-Pertahankan placeholder seperti [[T0]], [[T1]], dan [[BR]] persis pada tempatnya.
-Konteks dialog sebelumnya: ${JSON.stringify(contextPrev.slice(-4))}
-
-Input JSON:
-${JSON.stringify(payload)}
-
-Balas HANYA dalam format JSON Array murni: [{"id": 0, "text": "..."}]`;
-
-    const res = await fetch(`${ollamaHost}/api/generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: ollamaModel,
-        prompt,
-        stream: false,
-        format: 'json',
-        options: { temperature: 0.3 },
-      }),
-      signal: controller.signal,
-    });
-
-    clearTimeout(timeout);
-    if (!res.ok) return null;
-    const data = await res.json();
-    const parsed = JSON.parse(data.response);
-    const arr = Array.isArray(parsed) ? parsed : (parsed.translations || parsed.items || parsed.data);
-    if (!Array.isArray(arr) || arr.length !== linesBatch.length) return null;
-
-    return arr.map((item, i) => String(item.text || linesBatch[i]));
-  } catch {
-    clearTimeout(timeout);
-    return null;
-  }
-}
-
-/**
  * ENGINE 2: Free Cloud LLM API (Gemini 2.5 Flash Free Tier dengan Multi-Key Rotation)
  */
 /**
@@ -550,24 +501,19 @@ async function translateSubtitleContent(rawContent, options = {}) {
     const chunk = dialogueEntries.slice(b, b + batchSize);
     const maskedTexts = chunk.map(c => c.masked);
 
-    // Urutan Auto-Switch: 1. Ollama GPU -> 2. Gemini Multi-Key -> 3. Groq Multi-Key -> 4. Unlimited GTX + Pre-Shield + Polisher
-    let translatedChunk = await tryTranslateWithOllama(maskedTexts, persona, contextWindow);
+    // Urutan Auto-Switch: 1. Gemini Multi-Key -> 2. Groq Multi-Key -> 3. Unlimited GTX + Pre-Shield + Polisher
+    let translatedChunk = await tryTranslateWithGemini(maskedTexts, persona, contextWindow);
     if (translatedChunk) {
-      activeEngine = 'vastai_ollama_local_gpu';
+      activeEngine = 'gemini_flash_multi_key';
     } else {
-      translatedChunk = await tryTranslateWithGemini(maskedTexts, persona, contextWindow);
+      translatedChunk = await tryTranslateWithGroq(maskedTexts, persona, contextWindow);
       if (translatedChunk) {
-        activeEngine = 'gemini_flash_multi_key';
+        activeEngine = 'groq_llm_multi_key';
       } else {
-        translatedChunk = await tryTranslateWithGroq(maskedTexts, persona, contextWindow);
-        if (translatedChunk) {
-          activeEngine = 'groq_llm_multi_key';
-        } else {
-          const shieldedBatch = maskedTexts.map(t => protectCanonicalTerms(t, persona));
-          const gtxResult = await translateWithUnlimitedGtxBatch(shieldedBatch.map(s => s.shielded));
-          translatedChunk = gtxResult.map((txt, idx) => restoreCanonicalTerms(txt, shieldedBatch[idx].locked));
-          activeEngine = 'unlimited_gtx_fansub_polisher';
-        }
+        const shieldedBatch = maskedTexts.map(t => protectCanonicalTerms(t, persona));
+        const gtxResult = await translateWithUnlimitedGtxBatch(shieldedBatch.map(s => s.shielded));
+        translatedChunk = gtxResult.map((txt, idx) => restoreCanonicalTerms(txt, shieldedBatch[idx].locked));
+        activeEngine = 'unlimited_gtx_fansub_polisher';
       }
     }
 

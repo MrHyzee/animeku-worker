@@ -2,15 +2,15 @@
 
 /**
  * ==============================================================================
- * ANIMEKU VIDEO & SUBTITLE INGESTION PIPELINE CLI (VAST.AI GPU / R2 / HETZNER)
+ * ANIMEKU VIDEO & SUBTITLE INGESTION PIPELINE CLI (GOOGLE COLAB / GITHUB ACTIONS / BUNNY STREAM)
  * ==============================================================================
  * Fitur Utama:
- * 1. Nyaa.si 4-Layer Smart Search (Prioritas Multi-Sub Indo -> Eng Sub, Single & Batch)
- * 2. Selective Batch Rolling Loop (aria2c --bt-metadata-only & --select-file=N)
- * 3. Subtitle Extractor (ffprobe/ffmpeg) + Animeku Smart Fansub Unlimited AI Translator
- * 4. Multi-Resolution HLS fMP4 Single-File Transcoder (GPU NVENC / CPU Fallback: 4K/1080p/720p/480p)
- * 5. Multi-Storage Adapter (STORAGE_DRIVER = r2 [Testing] | hetzner [Production])
- * 6. Vast.ai Worker Daemon (Auto-poll antrean ingestion_jobs & Auto-Stop saat selesai)
+ * 1. Multi-Provider Smart Search (Nyaa.si, TokyoTosho, Western Scene)
+ * 2. Batch Download-Once Cache + Multi-Season Selection (S1+S2)
+ * 3. Subtitle Extractor (ffprobe/ffmpeg) + Animeku Smart Subtitle Localization v2
+ * 4. Dual-Audio Lossless Japanese Audio Selector
+ * 5. Bunny Stream Production Video + Captions API (.vtt)
+ * 6. Standby Worker Daemon (Google Colab & GitHub Actions)
  * ==============================================================================
  */
 
@@ -21,13 +21,6 @@ const crypto = require('crypto');
 const https = require('https');
 const http = require('http');
 const { execFileSync, spawnSync } = require('child_process');
-let S3Client = null;
-let PutObjectCommand = null;
-try {
-  const s3Module = require('@aws-sdk/client-s3');
-  S3Client = s3Module.S3Client;
-  PutObjectCommand = s3Module.PutObjectCommand;
-} catch (_) {}
 const {
   translateSubtitleContent,
   injectAnimekuSignatureToExistingAss,
@@ -47,49 +40,22 @@ const {
 } = require('./discover_series');
 
 // ==============================================================================
-// KONFIGURASI MANDIRI VPS & BUNNY STREAM (ZERO CLOUDFLARE RUNTIME)
+// KONFIGURASI MANDIRI VPS & BUNNY STREAM (POSTGRESQL 16 + BUNNY STREAM)
 // ==============================================================================
-const STORAGE_DRIVER = (process.env.STORAGE_DRIVER || 'bunny').toLowerCase(); // 'bunny' (Produksi Utama) | 'hetzner' | 'r2'
+const STORAGE_DRIVER = 'bunny';
 const WORKER_BASE_URL = (process.env.WORKER_BASE_URL || 'http://103.52.115.44').replace(/\/+$/, '');
 const BUNNY_LIBRARY_ID = process.env.BUNNY_LIBRARY_ID || '824044';
 const BUNNY_API_KEY = process.env.BUNNY_API_KEY || '';
-if (STORAGE_DRIVER === 'bunny' && !BUNNY_API_KEY) {
-  console.error('[CRITICAL] BUNNY_API_KEY wajib diset di environment variable untuk STORAGE_DRIVER=bunny.');
+if (!BUNNY_API_KEY) {
+  console.error('[CRITICAL] BUNNY_API_KEY wajib diset di environment variable untuk upload ke Bunny Stream.');
   process.exit(1);
 }
 const BUNNY_CDN_HOSTNAME = (process.env.BUNNY_CDN_HOSTNAME || 'vz-a43d21ad-647.b-cdn.net').replace(/\/+$/, '');
 
-const MEDIA_BASE_URL = (
-  process.env.MEDIA_BASE_URL ||
-  (STORAGE_DRIVER === 'bunny'
-    ? `https://${BUNNY_CDN_HOSTNAME}`
-    : (STORAGE_DRIVER === 'hetzner' ? 'https://media.animeku.app' : `${WORKER_BASE_URL}/media`))
-).replace(/\/+$/, '');
-
-// Kredensial R2 / Hetzner S3 (Fallback)
-const ACCOUNT_ID = process.env.CF_ACCOUNT_ID || '';
-const DATABASE_ID = process.env.CF_DATABASE_ID || '';
-const API_TOKEN = process.env.CF_API_TOKEN || '';
-const R2_ACCESS_KEY = process.env.R2_ACCESS_KEY || '';
-const R2_SECRET_KEY = process.env.R2_SECRET_KEY || '';
-const BUCKET_NAME = process.env.R2_BUCKET_NAME || 'animekuapp-media';
-const HETZNER_RCLONE_REMOTE = process.env.HETZNER_RCLONE_REMOTE || 'hetzner:/home/media';
-const HETZNER_S3_ENDPOINT = process.env.HETZNER_S3_ENDPOINT || '';
-
-const s3 = S3Client ? new S3Client({
-  region: 'auto',
-  endpoint: STORAGE_DRIVER === 'hetzner' && HETZNER_S3_ENDPOINT
-    ? HETZNER_S3_ENDPOINT
-    : (BUNNY_CDN_HOSTNAME ? `https://${BUNNY_CDN_HOSTNAME}` : undefined),
-  credentials: {
-    accessKeyId: process.env.HETZNER_ACCESS_KEY || R2_ACCESS_KEY,
-    secretAccessKey: process.env.HETZNER_SECRET_KEY || R2_SECRET_KEY,
-  },
-  maxAttempts: 5,
-}) : null;
+const MEDIA_BASE_URL = (process.env.MEDIA_BASE_URL || `https://${BUNNY_CDN_HOSTNAME}`).replace(/\/+$/, '');
 
 // ==============================================================================
-// HELPER DATABASE D1 & STORAGE ADAPTER
+// HELPER QUERY POSTGRESQL VPS & STORAGE ADAPTER
 // ==============================================================================
 async function executeD1Query(sql, params = []) {
   try {
@@ -103,23 +69,6 @@ async function executeD1Query(sql, params = []) {
       return data.results || [];
     }
   } catch (_) {}
-
-  if (ACCOUNT_ID && DATABASE_ID && API_TOKEN) {
-    try {
-      const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/d1/database/${DATABASE_ID}/query`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${API_TOKEN}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ sql, params }),
-      });
-      const data = await res.json();
-      if (data.success) {
-        return data.result?.[0]?.results || [];
-      }
-    } catch (_) {}
-  }
   return [];
 }
 
@@ -416,10 +365,9 @@ async function uploadCaptionToBunny(videoGuid, subtitleFilePath, srclang = 'id',
 }
 
 /**
- * Multi-Storage Upload Adapter (Mendukung Bunny Stream [Utama], Hetzner, & Cloudflare R2)
+ * Storage Upload Adapter (Bunny Stream Production Engine)
  */
 async function uploadToStorage(key, bufferOrFilePath, customContentType = null, customTitle = null, customCollectionName = null) {
-  const contentType = customContentType || getContentTypeByExt(key);
   const isFilePath = typeof bufferOrFilePath === 'string';
 
   let fileSizeStr = '';
@@ -430,91 +378,39 @@ async function uploadToStorage(key, bufferOrFilePath, customContentType = null, 
     fileSizeStr = `${(bufferOrFilePath.length / 1024).toFixed(1)} KB`;
   }
 
-  console.log(`☁️  [${STORAGE_DRIVER.toUpperCase()}] Mengunggah -> ${key} (${fileSizeStr})...`);
+  console.log(`☁️  [BUNNY] Mengunggah -> ${key} (${fileSizeStr})...`);
 
-  // 1. DRIVER BUNNY STREAM (Default Production Video Engine)
-  if (STORAGE_DRIVER === 'bunny') {
-    if (key.endsWith('.mp4') || key.endsWith('.mkv') || key.endsWith('.webm') || key.endsWith('.ts')) {
-      let localVideoPath = isFilePath ? bufferOrFilePath : null;
-      let tempCreated = false;
-      if (!isFilePath) {
-        localVideoPath = path.join(os.tmpdir(), `bunny_upload_${Date.now()}_${path.basename(key)}`);
-        fs.writeFileSync(localVideoPath, bufferOrFilePath);
-        tempCreated = true;
-      }
-      try {
-        let videoTitle = customTitle || null;
-        if (!videoTitle) {
-          // Parse dari key (cth: anime/solo-leveling/ep-1/video.mkv -> "Solo Leveling - Episode 1")
-          const parts = key.split('/');
-          if (parts.length >= 3 && /^ep-?\d+/i.test(parts[2])) {
-            const animeName = parts[1].replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-            const epNum = parts[2].replace(/^ep-?/i, '');
-            videoTitle = `${animeName} - Episode ${epNum}`;
-          } else {
-            videoTitle = path.basename(key);
-          }
+  if (key.endsWith('.mp4') || key.endsWith('.mkv') || key.endsWith('.webm') || key.endsWith('.ts')) {
+    let localVideoPath = isFilePath ? bufferOrFilePath : null;
+    let tempCreated = false;
+    if (!isFilePath) {
+      localVideoPath = path.join(os.tmpdir(), `bunny_upload_${Date.now()}_${path.basename(key)}`);
+      fs.writeFileSync(localVideoPath, bufferOrFilePath);
+      tempCreated = true;
+    }
+    try {
+      let videoTitle = customTitle || null;
+      if (!videoTitle) {
+        const parts = key.split('/');
+        if (parts.length >= 3 && /^ep-?\d+/i.test(parts[2])) {
+          const animeName = parts[1].replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+          const epNum = parts[2].replace(/^ep-?/i, '');
+          videoTitle = `${animeName} - Episode ${epNum}`;
+        } else {
+          videoTitle = path.basename(key);
         }
-        const targetCollection = customCollectionName || deriveSeriesNameFromKeyOrTitle(key, videoTitle);
-        const result = await uploadVideoToBunny(localVideoPath, videoTitle, targetCollection);
-        return result.playlistUrl;
-      } finally {
-        if (tempCreated && fs.existsSync(localVideoPath)) fs.unlinkSync(localVideoPath);
       }
-    } else {
-      // Subtitle atau file pendukung non-video (di-serve via VPS / Media Endpoint)
-      const subTargetUrl = `${WORKER_BASE_URL}/media/${key}`;
-      console.log(`ℹ️ [BUNNY] Subtitle didaftarkan: ${subTargetUrl}`);
-      return subTargetUrl;
-    }
-  }
-
-  // 2. DRIVER HETZNER STORAGE BOX (RCLONE)
-  if (STORAGE_DRIVER === 'hetzner' && !HETZNER_S3_ENDPOINT) {
-    let tmpFile = isFilePath ? bufferOrFilePath : null;
-    if (!tmpFile) {
-      tmpFile = path.join(os.tmpdir(), `animeku_upload_${Date.now()}_${path.basename(key)}`);
-      fs.writeFileSync(tmpFile, bufferOrFilePath);
-    }
-    try {
-      execFileSync('rclone', ['copyto', tmpFile, `${HETZNER_RCLONE_REMOTE}/${key}`], { stdio: 'inherit' });
+      const targetCollection = customCollectionName || deriveSeriesNameFromKeyOrTitle(key, videoTitle);
+      const result = await uploadVideoToBunny(localVideoPath, videoTitle, targetCollection);
+      return result.playlistUrl;
     } finally {
-      if (!isFilePath && tmpFile && fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
-    }
-    const publicUrl = `${MEDIA_BASE_URL}/${key}`;
-    console.log(`✅ Berhasil diunggah: ${publicUrl}`);
-    return publicUrl;
-  }
-
-  // 3. DRIVER S3 OBJECT STORAGE (R2 / HETZNER S3)
-  if (STORAGE_DRIVER === 'r2' && (!R2_ACCESS_KEY || !R2_SECRET_KEY)) {
-    throw new Error('Kredensial Cloudflare R2 belum diset! Harap gunakan STORAGE_DRIVER=bunny.');
-  }
-
-  const bodyBuffer = isFilePath ? fs.readFileSync(bufferOrFilePath) : bufferOrFilePath;
-  const putParams = {
-    Bucket: BUCKET_NAME,
-    Key: key,
-    Body: bodyBuffer,
-    ContentType: contentType,
-  };
-
-  let attempts = 0;
-  while (attempts < 5) {
-    try {
-      attempts++;
-      await s3.send(new PutObjectCommand(putParams));
-      break;
-    } catch (err) {
-      console.warn(`⚠️ Gagal unggah ${key} (Percobaan ${attempts}/5): ${err.message}`);
-      if (attempts >= 5) throw err;
-      await new Promise(r => setTimeout(r, 2000 * attempts));
+      if (tempCreated && fs.existsSync(localVideoPath)) fs.unlinkSync(localVideoPath);
     }
   }
 
-  const publicUrl = `${MEDIA_BASE_URL}/${key}`;
-  console.log(`✅ Berhasil diunggah: ${publicUrl}`);
-  return publicUrl;
+  const subTargetUrl = `${WORKER_BASE_URL}/media/${key}`;
+  console.log(`ℹ️ [BUNNY] Asset didaftarkan: ${subTargetUrl}`);
+  return subTargetUrl;
 }
 
 // ==============================================================================
@@ -1759,32 +1655,19 @@ async function handleMultiSelectEpisodic(options) {
 }
 
 // ==============================================================================
-// COMMAND 4: VAST.AI WORKER DAEMON (AMBIL ANTREAN DARI ingestion_jobs)
-// Siklus Hidup Cerdas (Smart Lifecycle):
-// 1. Ambil antrean berikutnya via GET /api/v1/ingestion/jobs/next.
-// 2. Jika ada job baru yang ditambahkan Admin saat job lain sedang diproses,
-//    worker langsung mengambil job tersebut pada putaran loop berikutnya tanpa jeda.
-// 3. Jika antrean kosong (0 queued):
-//    - Memulai Grace Period / Idle Cooldown (Default: 300 detik / 5 menit).
-//    - Jika admin memasukkan job dalam 5 menit ini, timer reset ke 0 & job diproses.
-//    - Jika sampai 5 menit tidak ada job baru, worker otomatis mematikan instance Vast.ai.
+// COMMAND 4: CLOUD WORKER DAEMON (GOOGLE COLAB & GITHUB ACTIONS)
 // ==============================================================================
 async function handleWorkerDaemon(options) {
   const runOnce = !!options.once;
-  const mode = options.mode || 'hls';
-  const workerName = options.worker || process.env.WORKER_NODE || 'vastai-gpu';
-  const isColabWorker = workerName === 'google-colab' || Boolean(process.env.COLAB_RELEASE_TAG);
-  const defaultAutoStop = isColabWorker ? 'false' : 'true';
-  const autoStopEnabled = (process.env.VASTAI_AUTO_STOP || defaultAutoStop).toLowerCase() === 'true';
-  const idleTimeoutSeconds = parseInt(process.env.VASTAI_IDLE_TIMEOUT_SECONDS || '300', 10);
+  const mode = options.mode || 'direct';
+  const workerName = options.worker || process.env.WORKER_NODE || 'google-colab';
   const pollIntervalSeconds = 15;
-  let accumulatedIdleSeconds = 0;
 
   console.log(`\n======================================================================`);
   console.log(`🤖 CLOUD INGESTION WORKER DAEMON BERJALAN (${workerName})`);
-  console.log(`   Storage Driver  : ${STORAGE_DRIVER.toUpperCase()} (${MEDIA_BASE_URL})`);
+  console.log(`   Storage Driver  : BUNNY (${MEDIA_BASE_URL})`);
   console.log(`   Default Mode    : ${mode.toUpperCase()}${mode === 'direct' ? ' (Direct Single-File Fast Streaming)' : ' (fMP4 Single-File Byte-Range)'}`);
-  console.log(`   Auto-Stop Policy: ${autoStopEnabled ? `AKTIF (${idleTimeoutSeconds}s / ${(idleTimeoutSeconds / 60).toFixed(1)} menit Cooldown)` : 'STANDBY (Non-stop)'}`);
+  console.log(`   Standby Policy  : ${runOnce ? 'RUN-ONCE (GitHub Actions)' : 'STANDBY (Non-stop 24/7)'}`);
   console.log(`======================================================================\n`);
 
   while (true) {
@@ -1802,53 +1685,11 @@ async function handleWorkerDaemon(options) {
         console.log('🛑 [RUN-ONCE] Antrean kosong. Menghentikan worker.');
         break;
       }
-
-      accumulatedIdleSeconds += pollIntervalSeconds;
-      const remainingSeconds = Math.max(0, idleTimeoutSeconds - accumulatedIdleSeconds);
-
-      if (autoStopEnabled) {
-        console.log(`⏳ Antrean kosong (0 queued). Cooldown aktif: ${accumulatedIdleSeconds}/${idleTimeoutSeconds}s (Sisa ${(remainingSeconds / 60).toFixed(1)}m sebelum Auto-Stop)...`);
-
-        if (accumulatedIdleSeconds >= idleTimeoutSeconds) {
-          console.log(`\n🛑 IDLE TIMEOUT REACHED (${idleTimeoutSeconds}s tanpa job baru).`);
-          console.log('⚡ Menjalankan prosedur penghentian mesin Vast.ai untuk memutus biaya sewa...');
-
-          // 1. Hentikan instance via API Vast.ai jika kredensial tersedia
-          const vastApiKey = process.env.VASTAI_API_KEY;
-          const vastInstanceId = process.env.VASTAI_INSTANCE_ID;
-          if (vastApiKey && vastInstanceId) {
-            try {
-              console.log(`📡 Memanggil Vast.ai API untuk menghentikan instance #${vastInstanceId}...`);
-              const stopRes = await fetch(`https://cloud.vast.ai/api/v0/instances/${vastInstanceId}/stop/`, {
-                method: 'PUT',
-                headers: { 'Authorization': `Bearer ${vastApiKey}`, 'Content-Type': 'application/json' },
-              });
-              const stopJson = await stopRes.json();
-              console.log('✅ Status Vast.ai Stop Response:', stopJson);
-            } catch (apiErr) {
-              console.warn(`⚠️ Vast.ai API stop error: ${apiErr.message}`);
-            }
-          }
-
-          // 2. Coba shutdown sistem lokal VM/Container jika diizinkan
-          try {
-            console.log('🔌 Mengirim sinyal shutdown / poweroff ke sistem...');
-            spawnSync('poweroff', [], { stdio: 'ignore' });
-          } catch (_) {}
-
-          console.log('👋 Worker daemon selesai.');
-          break;
-        }
-      } else {
-        console.log(`ℹ️  Antrean kosong. Menunggu ${pollIntervalSeconds} detik untuk job baru...`);
-      }
-
+      console.log(`ℹ️  Antrean kosong. Menunggu ${pollIntervalSeconds} detik untuk job baru...`);
       await new Promise(r => setTimeout(r, pollIntervalSeconds * 1000));
       continue;
     }
 
-    // JIKA MENEMUKAN JOB: Reset counter idle kembali ke 0 seketika!
-    accumulatedIdleSeconds = 0;
     const job = nextJobData;
     const jobSeason = job.season_number || 1;
 
