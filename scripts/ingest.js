@@ -1242,6 +1242,26 @@ async function handleAutoIngestNyaa(options) {
     try { return JSON.parse(anime.genres || '[]'); } catch { return []; }
   })();
 
+  // Smart Resume: Jika job sudah pernah berhasil upload ke Bunny Stream, tidak perlu download/upload ulang!
+  const existingStreamUrl = options.jobData?.stream_url;
+  const existingSubUrl = options.jobData?.sub_indo_url || null;
+  if (existingStreamUrl && /^https:\/\//i.test(existingStreamUrl)) {
+    try {
+      const probe = await fetch(existingStreamUrl, { method: 'HEAD', signal: AbortSignal.timeout(5000) });
+      if (probe.ok) {
+        console.log(`⚡ [SMART RESUME] Stream Bunny sudah aktif (${existingStreamUrl}) — lewati download & upload!`);
+        await reportJobProgress(jobId, {
+          status: 'completed',
+          percent: 100,
+          streamUrl: existingStreamUrl,
+          subIndoUrl: existingSubUrl,
+          log: `Smart Resume: Stream Bunny sudah tersedia, selesai tanpa download ulang.`,
+        });
+        return;
+      }
+    } catch (_) {}
+  }
+
   await reportJobProgress(jobId, { status: 'downloading', percent: 10, log: `Memulai download episode ${epNumber} (Season ${seasonNumber}) untuk ${anime.title}` });
 
   // 2. Cari kandidat terbaik di Nyaa.si jika magnet tidak diberikan langsung
@@ -1726,6 +1746,7 @@ async function handleWorkerDaemon(options) {
         batch: job.source_type === 'batch',
         mode,
         job_id: job.id,
+        jobData: job,
       });
       console.log(`✅ Job [${job.id}] SELESAI DENGAN SUKSES! Memeriksa apakah ada antrean baru yang ditambahkan...`);
     } catch (err) {
