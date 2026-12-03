@@ -31,7 +31,7 @@ const {
   protectCanonicalTerms,
   restoreCanonicalTerms,
   applySemanticEntityPolisher,
-} = require('./localization_rules');
+} = require('./localization_rules.cjs');
 
 // ==============================================================================
 // 1. KAMUS ISTILAH, CATATAN FANSUB ([TL NOTE]) & POLISHER PER GENRE
