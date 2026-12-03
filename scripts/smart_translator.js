@@ -390,6 +390,7 @@ async function translateWithUnlimitedGtxBatch(linesBatch) {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
       },
+      signal: AbortSignal.timeout(12000),
     });
 
     if (!res.ok) throw new Error(`GTX HTTP ${res.status}`);
@@ -401,24 +402,32 @@ async function translateWithUnlimitedGtxBatch(linesBatch) {
       return splitParts.map(s => s.trim());
     }
   } catch {
-    // Jika batch gabung gagal, fallback per-baris secara paralel
+    // Jika batch gabung gagal, fallback per-baris secara bertahap (maks 6 paralel)
   }
 
-  // Fallback paralel per item
-  return Promise.all(
-    linesBatch.map(async (line) => {
-      if (!line.trim()) return line;
-      try {
-        const u = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=id&dt=t&q=${encodeURIComponent(line)}`;
-        const r = await fetch(u);
-        if (!r.ok) return line;
-        const d = await r.json();
-        return (d?.[0] || []).map(c => c?.[0] || '').join('').trim() || line;
-      } catch {
-        return line;
-      }
-    })
-  );
+  const results = new Array(linesBatch.length);
+  const concurrency = 6;
+  for (let i = 0; i < linesBatch.length; i += concurrency) {
+    const slice = linesBatch.slice(i, i + concurrency);
+    const translatedSlice = await Promise.all(
+      slice.map(async (line) => {
+        if (!line.trim()) return line;
+        try {
+          const u = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=id&dt=t&q=${encodeURIComponent(line)}`;
+          const r = await fetch(u, { signal: AbortSignal.timeout(10000) });
+          if (!r.ok) return line;
+          const d = await r.json();
+          return (d?.[0] || []).map(c => c?.[0] || '').join('').trim() || line;
+        } catch {
+          return line;
+        }
+      })
+    );
+    for (let k = 0; k < translatedSlice.length; k++) {
+      results[i + k] = translatedSlice[k];
+    }
+  }
+  return results;
 }
 
 // ==============================================================================
@@ -497,7 +506,10 @@ async function translateSubtitleContent(rawContent, options = {}) {
   const extraNoteDialogues = [];
 
   // Proses per batch
+  const totalBatches = Math.ceil(dialogueEntries.length / batchSize);
   for (let b = 0; b < dialogueEntries.length; b += batchSize) {
+    const batchNo = Math.floor(b / batchSize) + 1;
+    console.log(`   🔄 Smart Translate batch ${batchNo}/${totalBatches} (${Math.min(b + batchSize, dialogueEntries.length)}/${dialogueEntries.length} baris)...`);
     const chunk = dialogueEntries.slice(b, b + batchSize);
     const maskedTexts = chunk.map(c => c.masked);
 

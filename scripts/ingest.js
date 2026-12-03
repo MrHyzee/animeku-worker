@@ -1188,7 +1188,7 @@ async function handleAutoIngestNyaa(options) {
   const seasonNumber = options.season ? parseInt(options.season, 10) : 1;
   const mode = (options.mode || 'hls').toLowerCase(); // 'hls' | 'direct'
   const isDryRun = !!options['dry-run'];
-  const jobId = options['job-id'] || options.jobId || process.env.JOB_ID || null;
+  const jobId = options.job_id || options['job-id'] || options.jobId || process.env.JOB_ID || null;
 
   if (!animeSlug) {
     console.error('❌ Parameter --anime <slug> wajib diisi! Contoh: node backend/scripts/ingest.js auto-ingest --anime solo-leveling --ep 1');
