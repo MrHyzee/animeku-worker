@@ -292,51 +292,115 @@ Balas HANYA dalam format JSON Array murni: [{"id": 0, "text": "..."}]`;
 /**
  * ENGINE 2: Free Cloud LLM API (Gemini 2.5 Flash Free Tier dengan Multi-Key Rotation)
  */
+/**
+ * ENGINE 2: Gemini API Multi-Key Auto-Rotation (gemini-3.5-flash-lite)
+ */
 let geminiKeyCursor = 0;
 async function tryTranslateWithGemini(linesBatch, persona, contextPrev = []) {
   const rawKeys = process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || '';
-  const keys = rawKeys.split(',').map(k => k.trim()).filter(Boolean);
+  const keys = rawKeys.split(/[\s,]+/).map(k => k.trim()).filter(Boolean);
   if (keys.length === 0) return null;
 
-  const apiKey = keys[geminiKeyCursor % keys.length];
-  geminiKeyCursor++;
-
-  try {
-    const payload = linesBatch.map((text, idx) => ({ id: idx, text }));
-    const prompt = `${getPersonaInstruction(persona)}
+  const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  const payload = linesBatch.map((text, idx) => ({ id: idx, text }));
+  const prompt = `${getPersonaInstruction(persona)}
 Terjemahkan array JSON subtitle berikut ke Bahasa Indonesia ala Fansub profesional (luwes, tidak kaku).
 Wajib pertahankan token [[T0]], [[T1]], [[BR]] apa adanya.
+Balas HANYA JSON Array: [{"id":0,"text":"..."}]
 Konteks sebelumnya: ${JSON.stringify(contextPrev.slice(-4))}
 
 Input:
 ${JSON.stringify(payload)}`;
 
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.3,
-          },
-        }),
-      }
-    );
+  for (let attempt = 0; attempt < keys.length; attempt++) {
+    const apiKey = keys[geminiKeyCursor % keys.length];
+    geminiKeyCursor++;
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              temperature: 0.3,
+            },
+          }),
+          signal: AbortSignal.timeout(20000),
+        }
+      );
 
-    if (!res.ok) return null;
-    const data = await res.json();
-    const textOut = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!textOut) return null;
+      if (!res.ok) continue;
+      const data = await res.json();
+      const textOut = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!textOut) continue;
 
-    const parsed = JSON.parse(textOut);
-    if (!Array.isArray(parsed) || parsed.length !== linesBatch.length) return null;
-    return parsed.map((item, i) => String(item.text || linesBatch[i]));
-  } catch {
-    return null;
+      const parsed = JSON.parse(textOut);
+      const arr = Array.isArray(parsed) ? parsed : (parsed.translations || parsed.items || parsed.data);
+      if (!Array.isArray(arr) || arr.length !== linesBatch.length) continue;
+      return arr.map((item, i) => String(item.text || linesBatch[i]));
+    } catch {
+      // Lanjut rotasi ke key berikutnya
+    }
   }
+  return null;
+}
+
+/**
+ * ENGINE 2B: Groq API Multi-Key Auto-Rotation
+ */
+let groqKeyCursor = 0;
+async function tryTranslateWithGroq(linesBatch, persona, contextPrev = []) {
+  const rawKeys = process.env.GROQ_API_KEYS || process.env.GROQ_API_KEY || '';
+  const keys = rawKeys.split(/[\s,]+/).map(k => k.trim()).filter(Boolean);
+  if (keys.length === 0) return null;
+
+  const model = process.env.GROQ_MODEL || 'openai/gpt-oss-20b';
+  const payload = linesBatch.map((text, idx) => ({ id: idx, text }));
+  const sysPrompt = `${getPersonaInstruction(persona)}
+Terjemahkan array JSON subtitle dari Bahasa Inggris ke Bahasa Indonesia ala Fansub profesional.
+Wajib pertahankan token [[T0]], [[T1]], [[BR]] apa adanya.
+Balas HANYA JSON Array murni: [{"id":0,"text":"..."}].`;
+  const userPrompt = `Konteks sebelumnya: ${JSON.stringify(contextPrev.slice(-4))}\nInput:\n${JSON.stringify(payload)}`;
+
+  for (let attempt = 0; attempt < keys.length; attempt++) {
+    const apiKey = keys[groqKeyCursor % keys.length];
+    groqKeyCursor++;
+    try {
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: sysPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.3,
+        }),
+        signal: AbortSignal.timeout(20000),
+      });
+
+      if (!res.ok) continue;
+      const data = await res.json();
+      const rawText = String(data?.choices?.[0]?.message?.content || '').trim();
+      if (!rawText) continue;
+
+      const jsonMatch = rawText.match(/\[[\s\S]*\]/);
+      if (!jsonMatch) continue;
+      const parsed = JSON.parse(jsonMatch[0]);
+      if (!Array.isArray(parsed) || parsed.length !== linesBatch.length) continue;
+      return parsed.map((item, i) => String(item.text || linesBatch[i]));
+    } catch {
+      // Lanjut rotasi ke key berikutnya
+    }
+  }
+  return null;
 }
 
 /**
@@ -465,19 +529,24 @@ async function translateSubtitleContent(rawContent, options = {}) {
     const chunk = dialogueEntries.slice(b, b + batchSize);
     const maskedTexts = chunk.map(c => c.masked);
 
-    // Urutan Auto-Switch: 1. Ollama GPU Vast.ai -> 2. Gemini Free Rotation -> 3. Unlimited GTX + Pre-Shield + Polisher
+    // Urutan Auto-Switch: 1. Ollama GPU -> 2. Gemini Multi-Key -> 3. Groq Multi-Key -> 4. Unlimited GTX + Pre-Shield + Polisher
     let translatedChunk = await tryTranslateWithOllama(maskedTexts, persona, contextWindow);
     if (translatedChunk) {
       activeEngine = 'vastai_ollama_local_gpu';
     } else {
       translatedChunk = await tryTranslateWithGemini(maskedTexts, persona, contextWindow);
       if (translatedChunk) {
-        activeEngine = 'gemini_flash_free_tier';
+        activeEngine = 'gemini_flash_multi_key';
       } else {
-        const shieldedBatch = maskedTexts.map(t => protectCanonicalTerms(t, persona));
-        const gtxResult = await translateWithUnlimitedGtxBatch(shieldedBatch.map(s => s.shielded));
-        translatedChunk = gtxResult.map((txt, idx) => restoreCanonicalTerms(txt, shieldedBatch[idx].locked));
-        activeEngine = 'unlimited_gtx_fansub_polisher';
+        translatedChunk = await tryTranslateWithGroq(maskedTexts, persona, contextWindow);
+        if (translatedChunk) {
+          activeEngine = 'groq_llm_multi_key';
+        } else {
+          const shieldedBatch = maskedTexts.map(t => protectCanonicalTerms(t, persona));
+          const gtxResult = await translateWithUnlimitedGtxBatch(shieldedBatch.map(s => s.shielded));
+          translatedChunk = gtxResult.map((txt, idx) => restoreCanonicalTerms(txt, shieldedBatch[idx].locked));
+          activeEngine = 'unlimited_gtx_fansub_polisher';
+        }
       }
     }
 
