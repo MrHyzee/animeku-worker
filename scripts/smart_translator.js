@@ -453,7 +453,7 @@ async function translateSubtitleContent(rawContent, options = {}) {
   if (assContent.includes('[V4+ Styles]') && !assContent.includes('Style: AnimekuSign')) {
     assContent = assContent.replace(
       /(\[V4\+ Styles\][\s\S]*?Format:[^\n]*\n)/i,
-      `$1Style: AnimekuSign,Plus Jakarta Sans,28,&H0080E5FF,&H000000FF,&H00140E0A,&H80000000,-1,0,0,0,100,100,0.5,0,1,2.0,0.8,8,40,40,28,1\nStyle: AnimekuNote,Plus Jakarta Sans,28,&H0080E5FF,&H000000FF,&H00140E0A,&H96000000,-1,0,0,0,100,100,0,0,1,2.2,1.0,8,50,50,34,1\n`
+      `$1Style: AnimekuSign,Plus Jakarta Sans,26,&H33FFFFFF,&H000000FF,&H00140E0A,&H80000000,0,0,0,0,100,100,0.4,0,1,1.6,0.8,8,40,40,28,1\nStyle: AnimekuNote,Plus Jakarta Sans,26,&H0080E5FF,&H000000FF,&H00140E0A,&H96000000,0,0,0,0,100,100,0,0,1,2.0,1.0,8,50,50,34,1\n`
     );
   }
 
@@ -584,7 +584,7 @@ async function translateSubtitleContent(rawContent, options = {}) {
   }
 
   // Suntikkan Signature Opening Credit "Diterjemahkan oleh Animeku" & Auto TL Notes
-  const signatureLine = `Dialogue: 1,0:00:04.00,0:00:10.50,AnimekuSign,,0,0,0,,{\\fad(600,600)\\an8}Diterjemahkan oleh Animeku`;
+  const signatureLine = `Dialogue: 1,0:00:02.00,0:00:06.00,AnimekuSign,,0,0,0,,{\\fad(450,450)\\an8}Diterjemahkan oleh Animeku`;
   const eventsHeaderIdx = lines.findIndex(l => l.trim().startsWith('[Events]'));
   if (eventsHeaderIdx !== -1) {
     const insertPos = Math.min(eventsHeaderIdx + 2, lines.length);
@@ -614,11 +614,11 @@ function injectAnimekuSignatureToExistingAss(rawAssContent) {
   if (content.includes('[V4+ Styles]') && !content.includes('Style: AnimekuSign')) {
     content = content.replace(
       /(\[V4\+ Styles\][\s\S]*?Format:[^\n]*\n)/i,
-      `$1Style: AnimekuSign,Plus Jakarta Sans,28,&H0080E5FF,&H000000FF,&H00140E0A,&H80000000,-1,0,0,0,100,100,0.5,0,1,2.0,0.8,8,40,40,28,1\n`
+      `$1Style: AnimekuSign,Plus Jakarta Sans,26,&H33FFFFFF,&H000000FF,&H00140E0A,&H80000000,0,0,0,0,100,100,0.4,0,1,1.6,0.8,8,40,40,28,1\n`
     );
   }
 
-  const sig = `Dialogue: 1,0:00:04.00,0:00:10.50,AnimekuSign,,0,0,0,,{\\fad(600,600)\\an8}Diterjemahkan oleh Animeku`;
+  const sig = `Dialogue: 1,0:00:02.00,0:00:06.00,AnimekuSign,,0,0,0,,{\\fad(450,450)\\an8}Diterjemahkan oleh Animeku`;
   if (content.includes('[Events]')) {
     content = content.replace(/(\[Events\][\s\S]*?Format:[^\n]*\n)/i, `$1${sig}\n`);
   }
