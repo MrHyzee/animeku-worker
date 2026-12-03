@@ -24,6 +24,14 @@
 
 const fs = require('fs');
 const path = require('path');
+const {
+  SUB_PERSONAS,
+  detectSubPersona,
+  getSubPersonaInstruction,
+  protectCanonicalTerms,
+  restoreCanonicalTerms,
+  applySemanticEntityPolisher,
+} = require('./localization_rules');
 
 // ==============================================================================
 // 1. KAMUS ISTILAH, CATATAN FANSUB ([TL NOTE]) & POLISHER PER GENRE
@@ -123,84 +131,16 @@ const ANIME_COMEDY_POLISH_RULES = [
   [/\bSaya sangat lelah\b/gi, 'Capek banget rasanya'],
 ];
 
-function detectPersona(category = 'anime', genres = []) {
-  const cat = String(category || 'anime').toLowerCase();
-  const genreStr = (Array.isArray(genres) ? genres.join(' ') : String(genres || '')).toLowerCase();
-
-  if (cat === 'donghua' || genreStr.includes('cultivation') || genreStr.includes('martial') || genreStr.includes('wuxia')) {
-    return 'donghua_cultivation';
-  }
-  if (cat === 'western') {
-    return 'western_cinematic';
-  }
-  if (genreStr.includes('comedy') || genreStr.includes('slice of life') || genreStr.includes('romance') || genreStr.includes('school')) {
-    return 'anime_comedy';
-  }
-  return 'anime_action';
+function getPersonaInstruction(persona) {
+  return getSubPersonaInstruction(persona);
 }
 
-function getPersonaInstruction(persona) {
-  switch (persona) {
-    case 'donghua_cultivation':
-      return `Gunakan gaya bahasa Fansub Donghua Kultivasi/Wuxia Indonesia yang epik, berwibawa, dan mengalir tajam. Gunakan diksi: "Tetua" (Elder), "Sekte" (Sect), "Ranah" (Realm), "Leluhur" (Ancestor), "Rekan Daois" (Fellow Daoist), "Kakak Senior/Adik Junior", dan "Cari mati kau, bocah tengik!" (Courting death). Hindari kata kaku seperti "Anda" untuk musuh (gunakan "Kau").`;
-    case 'anime_comedy':
-      return `Gunakan gaya bahasa Fansub Anime Comedy/Slice of Life Indonesia yang natural, ekspresif, luwes, dan enak dibaca anak muda (gunakan partikel seperti "deh", "dong", "kok", "lho", "Astaga", "Yang bener aja?!"). Jangan kaku seperti buku pelajaran.`;
-    case 'western_cinematic':
-      return `Gunakan gaya bahasa terjemahan sinematik Barat (seperti Netflix/Disney+ Indonesia resmi namun tetap hidup), adaptasikan idiom bahasa Inggris ke padanan emosi bahasa Indonesia yang natural.`;
-    case 'anime_action':
-    default:
-      return `Gunakan gaya bahasa Fansub Anime Action/Dark Fantasy Indonesia yang tajam, hype, dan sinematik. Pertahankan istilah ikonik seperti Dungeon, Hunter, Rank-S, Guild, Mana, Skill, Domain Expansion, Senpai, -san, -sama. Gunakan "Aku/Kau" saat pertarungan agar terasa intens.`;
-  }
+function detectPersona(category = 'anime', genres = [], sampleDialogues = []) {
+  return detectSubPersona(category, genres, sampleDialogues);
 }
 
 function applyAnimekuFansubPolisher(translatedText, originalEngText, persona) {
-  let out = String(translatedText || '').trim();
-  const orig = String(originalEngText || '').trim();
-
-  // 1. Terapkan aturan diksi sesuai persona
-  if (persona === 'donghua_cultivation') {
-    for (const [regex, replacement] of DONGHUA_POLISH_RULES) {
-      out = out.replace(regex, replacement);
-    }
-  } else if (persona === 'anime_comedy') {
-    for (const [regex, replacement] of ANIME_COMEDY_POLISH_RULES) {
-      out = out.replace(regex, replacement);
-    }
-  } else {
-    for (const [regex, replacement] of ANIME_ACTION_POLISH_RULES) {
-      out = out.replace(regex, replacement);
-    }
-  }
-
-  // 2. Pertahankan istilah ikonik yang sering salah diterjemahkan mesin
-  if (/\bDungeon\b/i.test(orig) && /\bpenjara bawah tanah\b/i.test(out)) {
-    out = out.replace(/\bpenjara bawah tanah\b/gi, 'Dungeon');
-  }
-  if (/\bHunter\b/i.test(orig) && /\bpemburu\b/i.test(out)) {
-    out = out.replace(/\bpemburu\b/gi, 'Hunter');
-  }
-  if (/\bGuild\b/i.test(orig) && /\bserikat\b/i.test(out)) {
-    out = out.replace(/\bserikat\b/gi, 'Guild');
-  }
-  const cleanOrigAlpha = orig.replace(/\{[^}]*\}/g, '').replace(/[^a-zA-Z]/g, '').toLowerCase();
-  if (cleanOrigAlpha === 'arise') {
-    out = 'Bangkitlah!';
-  }
-
-  // 3. Climax / Skill Emphasis Styling: jika teriakan pendek berenergi tinggi (! / ?!)
-  const plainNoTags = out.replace(/\{[^}]*\}/g, '').trim();
-  const isSkillShout =
-    plainNoTags.endsWith('!') &&
-    plainNoTags.length >= 4 &&
-    plainNoTags.length <= 32 &&
-    (/(!{2,}|\bBangkitlah|\bJurus|\bTeknik|\bApi\s+Langit|\bDomain\s+Expansion|\bBankai|\bRasengan|\bSerangan)/i.test(plainNoTags) ||
-      orig === orig.toUpperCase());
-
-  if (isSkillShout && !out.startsWith('{\\b1')) {
-    out = `{\\b1}${out}{\\b0}`;
-  }
-
-  return out;
+  return applySemanticEntityPolisher(translatedText, originalEngText, persona);
 }
 
 // ==============================================================================
@@ -454,10 +394,10 @@ async function translateSubtitleContent(rawContent, options = {}) {
     category = 'anime',
     genres = [],
     animeTitle = 'Animeku Series',
+    subPersona = 'auto',
     batchSize = 40,
   } = options;
 
-  const persona = detectPersona(category, genres);
   let assContent = rawContent;
 
   if (format === 'srt' || (!rawContent.includes('[Events]') && rawContent.includes('-->'))) {
@@ -509,6 +449,12 @@ async function translateSubtitleContent(rawContent, options = {}) {
     }
   }
 
+  // Lapis 1 + Lapis 2: Deteksi Sub-Persona (Auto atau Override Manual)
+  const samplePlainLines = dialogueEntries.slice(0, 200).map(e => e.rawText.replace(/\{[^}]*\}/g, ''));
+  const persona = (subPersona && subPersona !== 'auto' && SUB_PERSONAS[subPersona])
+    ? subPersona
+    : detectSubPersona(category, genres, samplePlainLines);
+
   let activeEngine = 'unlimited_gtx_fansub_polisher';
   const contextWindow = [];
   const injectedNotes = new Set();
@@ -519,7 +465,7 @@ async function translateSubtitleContent(rawContent, options = {}) {
     const chunk = dialogueEntries.slice(b, b + batchSize);
     const maskedTexts = chunk.map(c => c.masked);
 
-    // Urutan Auto-Switch: 1. Ollama GPU Vast.ai -> 2. Gemini Free Rotation -> 3. Unlimited GTX + Polisher
+    // Urutan Auto-Switch: 1. Ollama GPU Vast.ai -> 2. Gemini Free Rotation -> 3. Unlimited GTX + Pre-Shield + Polisher
     let translatedChunk = await tryTranslateWithOllama(maskedTexts, persona, contextWindow);
     if (translatedChunk) {
       activeEngine = 'vastai_ollama_local_gpu';
@@ -528,7 +474,9 @@ async function translateSubtitleContent(rawContent, options = {}) {
       if (translatedChunk) {
         activeEngine = 'gemini_flash_free_tier';
       } else {
-        translatedChunk = await translateWithUnlimitedGtxBatch(maskedTexts);
+        const shieldedBatch = maskedTexts.map(t => protectCanonicalTerms(t, persona));
+        const gtxResult = await translateWithUnlimitedGtxBatch(shieldedBatch.map(s => s.shielded));
+        translatedChunk = gtxResult.map((txt, idx) => restoreCanonicalTerms(txt, shieldedBatch[idx].locked));
         activeEngine = 'unlimited_gtx_fansub_polisher';
       }
     }

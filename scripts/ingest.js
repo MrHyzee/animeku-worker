@@ -351,6 +351,29 @@ async function uploadCaptionToBunny(videoGuid, subtitleFilePath, srclang = 'id',
       targetVttPath = path.join(os.tmpdir(), `bunny_cap_${videoGuid}_${srclang}_${Date.now()}.vtt`);
       try {
         execFileSync('ffmpeg', ['-y', '-i', cleanInputPath, targetVttPath], { stdio: 'pipe' });
+        // Deduplikasi cue animasi/karaoke identik beruntun pada .vtt
+        const rawVtt = fs.readFileSync(targetVttPath, 'utf8');
+        const vttBlocks = rawVtt.split(/\r?\n\r?\n/);
+        const dedupedBlocks = [];
+        let prevBody = '';
+        let prevStart = '';
+        for (const blk of vttBlocks) {
+          const lines = blk.split(/\r?\n/);
+          const tIdx = lines.findIndex((l) => l.includes('-->'));
+          if (tIdx === -1) {
+            if (blk.trim()) dedupedBlocks.push(blk);
+            continue;
+          }
+          const timeLine = lines[tIdx].trim();
+          const body = lines.slice(tIdx + 1).join('\n').trim();
+          if (!body || /^m\s+\d+\s+\d+\s+[lb]/i.test(body.replace(/<[^>]+>/g, ''))) continue;
+          const startPrefix = timeLine.split('-->')[0].trim().slice(0, 8); // HH:MM:SS
+          if (body === prevBody && startPrefix === prevStart) continue;
+          prevBody = body;
+          prevStart = startPrefix;
+          dedupedBlocks.push(`${timeLine}\n${body}`);
+        }
+        fs.writeFileSync(targetVttPath, 'WEBVTT\n\n' + dedupedBlocks.filter((b) => !b.startsWith('WEBVTT')).join('\n\n') + '\n', 'utf8');
       } finally {
         if (tempCleanAss && fs.existsSync(tempCleanAss)) {
           try { fs.unlinkSync(tempCleanAss); } catch (_) {}
