@@ -250,6 +250,17 @@ function parseNyaaTitleMetadata(title) {
   const groupMatch = raw.match(/^\[([^\]]+)\]/);
   const releaseGroup = groupMatch ? groupMatch[1].trim() : 'Unknown';
 
+  // 1B. Deteksi Nomor Season (S01, S02, Season 02, 2nd Season, dsb.)
+  let seasonNumber = 1;
+  const seasonMatch = raw.match(/\b(?:season|s)\s*0*(\d{1,2})\b/i) ||
+                      raw.match(/\b(\d{1,2})(?:st|nd|rd|th)\s*season\b/i);
+  if (seasonMatch) {
+    const sParsed = parseInt(seasonMatch[1], 10);
+    if (sParsed > 0 && sParsed < 50) {
+      seasonNumber = sParsed;
+    }
+  }
+
   // 2. Deteksi Batch & Rentang Episode terlebih dahulu
   let isBatch = /\[batch\]|\(batch\)|\bbatch\b|\bcomplete\b|\bfull\s*season\b|\bseason\s*0*\d+\b/i.test(raw) &&
     !/(?:-|\s)0*\d{1,3}\s*\[(?:1080p|720p)/i.test(raw);
@@ -265,7 +276,7 @@ function parseNyaaTitleMetadata(title) {
     }
   }
 
-  if (isBatch && !batchRange && /\bseason\s*0*1\b/i.test(raw)) {
+  if (isBatch && !batchRange) {
     batchRange = { start: 1, end: 26 };
   }
 
@@ -315,6 +326,7 @@ function parseNyaaTitleMetadata(title) {
 
   return {
     releaseGroup,
+    seasonNumber,
     isJunk: isStandaloneJunk || isForeignOnlyDub || isRecapHalf,
     isBatch,
     batchRange,
@@ -329,11 +341,19 @@ function parseNyaaTitleMetadata(title) {
   };
 }
 
-function scoreNyaaItem(item, { epNumber, mode = 'any' }) {
+function scoreNyaaItem(item, { epNumber, mode = 'any', targetSeason = 1 }) {
   const meta = parseNyaaTitleMetadata(item.title);
   if (meta.isJunk) return null;
   if (item.seeders <= 0) return null;
   if (meta.isRaw || item.category_id === '1_4') return null;
+
+  // Filter Season
+  const tSeason = targetSeason ? parseInt(targetSeason, 10) : 1;
+  if (meta.seasonNumber !== tSeason) {
+    if (mode === 'batch' || tSeason > 1 || meta.seasonNumber > 1) {
+      return null;
+    }
+  }
 
   if (epNumber !== null && epNumber !== undefined && !Number.isNaN(epNumber)) {
     if (!meta.isBatch) {
@@ -348,6 +368,12 @@ function scoreNyaaItem(item, { epNumber, mode = 'any' }) {
 
   let score = 0;
   const scoreBreakdown = [];
+
+  // 0. Bonus Season Match
+  if (meta.seasonNumber === tSeason) {
+    score += 40;
+    scoreBreakdown.push(`Season S${tSeason} Match (+40)`);
+  }
 
   // 1. Skor Subtitle (Prioritas Utama: Multi-Sub Indo > Clean Eng Sub)
   let subStrategy = 'smart_translate';
@@ -429,8 +455,10 @@ async function searchNyaaLocalOrCloud({
   queryOrSlug,
   animeRow = null,
   epNumber = null,
+  season = 1,
   mode = 'any',
 }) {
+  const targetSeason = season ? parseInt(season, 10) : 1;
   const aliases = [];
   const slugKey = String(queryOrSlug || '').toLowerCase().trim();
 
@@ -468,10 +496,21 @@ async function searchNyaaLocalOrCloud({
 
   for (const alias of aliases.slice(0, 3)) {
     const queriesToTry = [];
-    if (paddedEp && mode !== 'batch') {
-      queriesToTry.push(`${alias} ${paddedEp}`);
+    if (targetSeason > 1) {
+      if (paddedEp && mode !== 'batch') {
+        queriesToTry.push(`${alias} S${targetSeason} ${paddedEp}`);
+        queriesToTry.push(`${alias} Season ${targetSeason} ${paddedEp}`);
+      }
+      queriesToTry.push(`${alias} Season ${targetSeason}`);
+      queriesToTry.push(`${alias} S0${targetSeason}`);
+      queriesToTry.push(`${alias} S${targetSeason}`);
+      queriesToTry.push(`${alias} ${targetSeason}nd Season`);
+    } else {
+      if (paddedEp && mode !== 'batch') {
+        queriesToTry.push(`${alias} ${paddedEp}`);
+      }
+      queriesToTry.push(alias);
     }
-    queriesToTry.push(alias);
 
     for (const q of queriesToTry) {
       const rssUrl = `https://nyaa.si/?page=rss&c=1_0&f=0&q=${encodeURIComponent(q)}`;
@@ -480,7 +519,7 @@ async function searchNyaaLocalOrCloud({
         const rawItems = parseNyaaRssXml(xml);
 
         for (const rawItem of rawItems) {
-          const scored = scoreNyaaItem(rawItem, { epNumber, mode });
+          const scored = scoreNyaaItem(rawItem, { epNumber, mode, targetSeason });
           if (scored) {
             const key = scored.info_hash || scored.title;
             if (!allCandidatesMap.has(key)) {
@@ -511,6 +550,7 @@ async function searchNyaaLocalOrCloud({
 
   return {
     query: queryOrSlug,
+    season: targetSeason,
     anime_title: animeRow?.title || rawCleaned,
     category: animeRow?.category || 'anime',
     target_episode: epNumber,

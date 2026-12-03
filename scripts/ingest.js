@@ -8,7 +8,7 @@
  * 1. Nyaa.si 4-Layer Smart Search (Prioritas Multi-Sub Indo -> Eng Sub, Single & Batch)
  * 2. Selective Batch Rolling Loop (aria2c --bt-metadata-only & --select-file=N)
  * 3. Subtitle Extractor (ffprobe/ffmpeg) + Animeku Smart Fansub Unlimited AI Translator
- * 4. Single-File Video Fast Direct Ingestion (High-Throughput MKV/MP4 ke Cloudflare R2 / Hetzner)
+ * 4. Multi-Resolution HLS fMP4 Single-File Transcoder (GPU NVENC / CPU Fallback: 4K/1080p/720p/480p)
  * 5. Multi-Storage Adapter (STORAGE_DRIVER = r2 [Testing] | hetzner [Production])
  * 6. Vast.ai Worker Daemon (Auto-poll antrean ingestion_jobs & Auto-Stop saat selesai)
  * ==============================================================================
@@ -17,9 +17,17 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const https = require('https');
-const { execFileSync, spawnSync, spawn } = require('child_process');
-const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
+const http = require('http');
+const { execFileSync, spawnSync } = require('child_process');
+let S3Client = null;
+let PutObjectCommand = null;
+try {
+  const s3Module = require('@aws-sdk/client-s3');
+  S3Client = s3Module.S3Client;
+  PutObjectCommand = s3Module.PutObjectCommand;
+} catch (_) {}
 const {
   translateSubtitleContent,
   injectAnimekuSignatureToExistingAss,
@@ -27,6 +35,9 @@ const {
 const {
   searchNyaaLocalOrCloud,
 } = require('./nyaa_finder');
+const {
+  searchAnimeMultiProvider,
+} = require('./multi_provider_resolver');
 const {
   searchWesternScene,
   WESTERN_ALIAS_REGISTRY,
@@ -41,9 +52,12 @@ const {
 const STORAGE_DRIVER = (process.env.STORAGE_DRIVER || 'bunny').toLowerCase(); // 'bunny' (Produksi Utama) | 'hetzner' | 'r2'
 const WORKER_BASE_URL = (process.env.WORKER_BASE_URL || 'http://103.52.115.44').replace(/\/+$/, '');
 const BUNNY_LIBRARY_ID = process.env.BUNNY_LIBRARY_ID || '824044';
-const BUNNY_API_KEY = process.env.BUNNY_API_KEY || '9c54f545-977e-4a9b-ac2810ab3206-1352-4634';
+const BUNNY_API_KEY = process.env.BUNNY_API_KEY || '';
+if (STORAGE_DRIVER === 'bunny' && !BUNNY_API_KEY) {
+  console.error('[CRITICAL] BUNNY_API_KEY wajib diset di environment variable untuk STORAGE_DRIVER=bunny.');
+  process.exit(1);
+}
 const BUNNY_CDN_HOSTNAME = (process.env.BUNNY_CDN_HOSTNAME || 'vz-a43d21ad-647.b-cdn.net').replace(/\/+$/, '');
-const BUNNY_READONLY_KEY = process.env.BUNNY_READONLY_KEY || '855cf6c4-9247-4f19-ab6326b314c6-0617-4818';
 
 const MEDIA_BASE_URL = (
   process.env.MEDIA_BASE_URL ||
@@ -52,26 +66,30 @@ const MEDIA_BASE_URL = (
     : (STORAGE_DRIVER === 'hetzner' ? 'https://media.animeku.app' : `${WORKER_BASE_URL}/media`))
 ).replace(/\/+$/, '');
 
-// Optional Fallback Storage S3 / Hetzner
+// Kredensial R2 / Hetzner S3 (Fallback)
+const ACCOUNT_ID = process.env.CF_ACCOUNT_ID || '';
+const DATABASE_ID = process.env.CF_DATABASE_ID || '';
+const API_TOKEN = process.env.CF_API_TOKEN || '';
+const R2_ACCESS_KEY = process.env.R2_ACCESS_KEY || '';
+const R2_SECRET_KEY = process.env.R2_SECRET_KEY || '';
+const BUCKET_NAME = process.env.R2_BUCKET_NAME || 'animekuapp-media';
 const HETZNER_RCLONE_REMOTE = process.env.HETZNER_RCLONE_REMOTE || 'hetzner:/home/media';
 const HETZNER_S3_ENDPOINT = process.env.HETZNER_S3_ENDPOINT || '';
-const BUCKET_NAME = process.env.R2_BUCKET_NAME || 'animekuapp-media';
 
-let s3 = null;
-if (STORAGE_DRIVER === 'hetzner' || STORAGE_DRIVER === 'r2') {
-  s3 = new S3Client({
-    region: 'auto',
-    endpoint: HETZNER_S3_ENDPOINT || process.env.S3_ENDPOINT || '',
-    credentials: {
-      accessKeyId: process.env.HETZNER_ACCESS_KEY || process.env.R2_ACCESS_KEY || '',
-      secretAccessKey: process.env.HETZNER_SECRET_KEY || process.env.R2_SECRET_KEY || '',
-    },
-    maxAttempts: 5,
-  });
-}
+const s3 = S3Client ? new S3Client({
+  region: 'auto',
+  endpoint: STORAGE_DRIVER === 'hetzner' && HETZNER_S3_ENDPOINT
+    ? HETZNER_S3_ENDPOINT
+    : (BUNNY_CDN_HOSTNAME ? `https://${BUNNY_CDN_HOSTNAME}` : undefined),
+  credentials: {
+    accessKeyId: process.env.HETZNER_ACCESS_KEY || R2_ACCESS_KEY,
+    secretAccessKey: process.env.HETZNER_SECRET_KEY || R2_SECRET_KEY,
+  },
+  maxAttempts: 5,
+}) : null;
 
 // ==============================================================================
-// HELPER DATABASE POSTGRESQL MANDIRI VIA REST API VPS
+// HELPER DATABASE D1 & STORAGE ADAPTER
 // ==============================================================================
 async function executeD1Query(sql, params = []) {
   try {
@@ -85,71 +103,24 @@ async function executeD1Query(sql, params = []) {
       return data.results || [];
     }
   } catch (_) {}
-  return [];
-}
 
-async function getAnimeDetails(slugOrId, options = {}) {
-  // 1. Jika jobData sudah disertakan dari worker daemon (/next)
-  if (options.jobData && options.jobData.anime_title) {
-    const j = options.jobData;
-    return {
-      id: j.anime_id || j.anime_slug || slugOrId,
-      title: j.anime_title,
-      title_japanese: j.title_japanese || j.anime_title,
-      slug: j.anime_slug || slugOrId,
-      category: j.category || 'anime',
-      genres: Array.isArray(j.anime_genres) ? JSON.stringify(j.anime_genres) : (j.anime_genres || '[]'),
-      poster_url: j.poster_url || '',
-      banner_url: j.banner_url || '',
-    };
-  }
-
-  // 2. Jika animeData eksplisit disertakan
-  if (options.animeData && options.animeData.title) {
-    return options.animeData;
-  }
-
-  // 3. Ambil dari Worker API (Bebas Token API Cloudflare)
-  try {
-    const res = await fetch(`${WORKER_BASE_URL}/api/v1/anime/${encodeURIComponent(slugOrId)}`);
-    const json = await res.json();
-    if (json.success && json.data) {
-      const a = json.data;
-      return {
-        id: a.id || a.slug || slugOrId,
-        title: a.title,
-        title_japanese: a.title_japanese || a.title,
-        slug: a.slug || slugOrId,
-        category: a.category || 'anime',
-        genres: Array.isArray(a.genres) ? JSON.stringify(a.genres) : (a.genres || '[]'),
-        poster_url: a.poster_url || '',
-        banner_url: a.banner_url || '',
-      };
-    }
-  } catch (_) {}
-
-  // 4. Fallback ke query D1 langsung jika API_TOKEN tersedia
-  if (API_TOKEN) {
+  if (ACCOUNT_ID && DATABASE_ID && API_TOKEN) {
     try {
-      const rows = await executeD1Query(
-        'SELECT id, title, title_japanese, slug, category, genres, poster_url, banner_url FROM animes WHERE slug = ? OR id = ?',
-        [slugOrId, slugOrId]
-      );
-      if (rows && rows.length > 0) return rows[0];
+      const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/d1/database/${DATABASE_ID}/query`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${API_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ sql, params }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        return data.result?.[0]?.results || [];
+      }
     } catch (_) {}
   }
-
-  // 5. Default fallback objek
-  return {
-    id: slugOrId,
-    title: slugOrId,
-    title_japanese: slugOrId,
-    slug: slugOrId,
-    category: 'anime',
-    genres: '[]',
-    poster_url: '',
-    banner_url: '',
-  };
+  return [];
 }
 
 async function reportJobProgress(jobId, { status, percent, log = null, streamUrl = null, subIndoUrl = null }) {
@@ -163,12 +134,21 @@ async function reportJobProgress(jobId, { status, percent, log = null, streamUrl
     if (streamUrl) updateBody.stream_url = streamUrl;
     if (subIndoUrl) updateBody.sub_indo_url = subIndoUrl;
 
-    await fetch(`${WORKER_BASE_URL}/api/v1/ingestion/jobs/${jobId}`, {
+    const res = await fetch(`${WORKER_BASE_URL}/api/v1/ingestion/jobs/${jobId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updateBody),
     });
+    if (res.status === 409 && status !== 'failed') {
+      const data = await res.json().catch(() => ({}));
+      if (data.aborted) {
+        const abortErr = new Error(`Job dihentikan oleh Admin (${data.status})`);
+        abortErr.isAdminAborted = true;
+        throw abortErr;
+      }
+    }
   } catch (err) {
+    if (err.isAdminAborted) throw err;
     // Non-blocking report error
   }
 }
@@ -201,14 +181,97 @@ function getContentTypeByExt(key) {
   return 'video/mp4';
 }
 
+const bunnyCollectionCache = new Map();
+
+/**
+ * Cari atau buat Collection (folder) di Bunny Stream berdasarkan nama series
+ */
+async function ensureBunnyCollection(collectionName) {
+  const cleanName = String(collectionName || '').trim();
+  if (!cleanName) return null;
+
+  const cacheKey = cleanName.toLowerCase();
+  if (bunnyCollectionCache.has(cacheKey)) {
+    return bunnyCollectionCache.get(cacheKey);
+  }
+
+  try {
+    const searchRes = await fetch(
+      `https://video.bunnycdn.com/library/${BUNNY_LIBRARY_ID}/collections?search=${encodeURIComponent(cleanName)}&itemsPerPage=100`,
+      {
+        method: 'GET',
+        headers: {
+          'AccessKey': BUNNY_API_KEY,
+          'Accept': 'application/json',
+        },
+      }
+    );
+
+    if (searchRes.ok) {
+      const searchJson = await searchRes.json();
+      const existing = (searchJson.items || []).find(
+        (c) => String(c.name || '').trim().toLowerCase() === cacheKey
+      );
+      if (existing?.guid) {
+        bunnyCollectionCache.set(cacheKey, existing.guid);
+        return existing.guid;
+      }
+    }
+
+    const createRes = await fetch(
+      `https://video.bunnycdn.com/library/${BUNNY_LIBRARY_ID}/collections`,
+      {
+        method: 'POST',
+        headers: {
+          'AccessKey': BUNNY_API_KEY,
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+        },
+        body: JSON.stringify({ name: cleanName }),
+      }
+    );
+
+    if (createRes.ok) {
+      const created = await createRes.json();
+      if (created?.guid) {
+        console.log(`📁 [BUNNY STREAM] Collection baru dibuat: "${cleanName}" (${created.guid})`);
+        bunnyCollectionCache.set(cacheKey, created.guid);
+        return created.guid;
+      }
+    } else {
+      const errText = await createRes.text();
+      console.warn(`⚠️ [BUNNY STREAM] Gagal membuat collection "${cleanName}" (HTTP ${createRes.status}): ${errText}`);
+    }
+  } catch (err) {
+    console.warn(`⚠️ [BUNNY STREAM] Error ensureBunnyCollection("${cleanName}"): ${err.message}`);
+  }
+
+  return null;
+}
+
+function deriveSeriesNameFromKeyOrTitle(key, title) {
+  if (title && typeof title === 'string') {
+    const m = title.match(/^(.+?)\s+-\s+(?:Season\s+\d+\s+)?Episode\s+\d+/i);
+    if (m && m[1]) return m[1].trim();
+  }
+  const parts = String(key || '').split('/').filter(Boolean);
+  if (parts.length >= 2) {
+    return parts[1].replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  return null;
+}
+
 /**
  * Upload Video ke Bunny Stream (Video Library ID & API Key)
  */
-function uploadVideoToBunny(filePath, title) {
+function uploadVideoToBunny(filePath, title, collectionName = null) {
   return new Promise(async (resolve, reject) => {
     try {
-      console.log(`🐰 [BUNNY STREAM] Mendaftarkan video di Library ${BUNNY_LIBRARY_ID} (${title})...`);
-      const createData = JSON.stringify({ title });
+      const collectionId = collectionName ? await ensureBunnyCollection(collectionName) : null;
+      console.log(`🐰 [BUNNY STREAM] Mendaftarkan video di Library ${BUNNY_LIBRARY_ID} (${title})${collectionId ? ` [Collection: ${collectionName}]` : ''}...`);
+      const payload = { title };
+      if (collectionId) payload.collectionId = collectionId;
+      const createData = JSON.stringify(payload);
       const createRes = await fetch(`https://video.bunnycdn.com/library/${BUNNY_LIBRARY_ID}/videos`, {
         method: 'POST',
         headers: {
@@ -264,9 +327,57 @@ function uploadVideoToBunny(filePath, title) {
 }
 
 /**
+ * Konversi subtitle (.ass/.srt -> .vtt) lalu unggah ke Bunny Stream Captions API
+ */
+async function uploadCaptionToBunny(videoGuid, subtitleFilePath, srclang = 'id', label = 'Bahasa Indonesia') {
+  if (!videoGuid || !subtitleFilePath || !fs.existsSync(subtitleFilePath)) return null;
+
+  let targetVttPath = subtitleFilePath;
+  let tempVttCreated = false;
+  try {
+    if (!subtitleFilePath.toLowerCase().endsWith('.vtt')) {
+      targetVttPath = path.join(os.tmpdir(), `bunny_cap_${videoGuid}_${srclang}_${Date.now()}.vtt`);
+      execFileSync('ffmpeg', ['-y', '-i', subtitleFilePath, targetVttPath], { stdio: 'pipe' });
+      tempVttCreated = true;
+    }
+
+    const captionsFile = fs.readFileSync(targetVttPath).toString('base64');
+    const res = await fetch(
+      `https://video.bunnycdn.com/library/${BUNNY_LIBRARY_ID}/videos/${videoGuid}/captions/${encodeURIComponent(srclang)}`,
+      {
+        method: 'POST',
+        headers: {
+          'AccessKey': BUNNY_API_KEY,
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+        },
+        body: JSON.stringify({ srclang, label, captionsFile }),
+      }
+    );
+
+    if (!res.ok) {
+      const errText = await res.text();
+      console.warn(`⚠️ [BUNNY CAPTION] Gagal upload caption ${srclang} untuk ${videoGuid} (HTTP ${res.status}): ${errText}`);
+      return null;
+    }
+
+    const captionUrl = `https://${BUNNY_CDN_HOSTNAME}/${videoGuid}/captions/${srclang}.vtt`;
+    console.log(`💬 [BUNNY CAPTION] Subtitle ${srclang} terpasang: ${captionUrl}`);
+    return captionUrl;
+  } catch (err) {
+    console.warn(`⚠️ [BUNNY CAPTION] Error uploadCaptionToBunny(${srclang}): ${err.message}`);
+    return null;
+  } finally {
+    if (tempVttCreated && fs.existsSync(targetVttPath)) {
+      try { fs.unlinkSync(targetVttPath); } catch (_) {}
+    }
+  }
+}
+
+/**
  * Multi-Storage Upload Adapter (Mendukung Bunny Stream [Utama], Hetzner, & Cloudflare R2)
  */
-async function uploadToStorage(key, bufferOrFilePath, customContentType = null) {
+async function uploadToStorage(key, bufferOrFilePath, customContentType = null, customTitle = null, customCollectionName = null) {
   const contentType = customContentType || getContentTypeByExt(key);
   const isFilePath = typeof bufferOrFilePath === 'string';
 
@@ -291,14 +402,26 @@ async function uploadToStorage(key, bufferOrFilePath, customContentType = null) 
         tempCreated = true;
       }
       try {
-        const videoTitle = path.basename(key);
-        const result = await uploadVideoToBunny(localVideoPath, videoTitle);
+        let videoTitle = customTitle || null;
+        if (!videoTitle) {
+          // Parse dari key (cth: anime/solo-leveling/ep-1/video.mkv -> "Solo Leveling - Episode 1")
+          const parts = key.split('/');
+          if (parts.length >= 3 && /^ep-?\d+/i.test(parts[2])) {
+            const animeName = parts[1].replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+            const epNum = parts[2].replace(/^ep-?/i, '');
+            videoTitle = `${animeName} - Episode ${epNum}`;
+          } else {
+            videoTitle = path.basename(key);
+          }
+        }
+        const targetCollection = customCollectionName || deriveSeriesNameFromKeyOrTitle(key, videoTitle);
+        const result = await uploadVideoToBunny(localVideoPath, videoTitle, targetCollection);
         return result.playlistUrl;
       } finally {
         if (tempCreated && fs.existsSync(localVideoPath)) fs.unlinkSync(localVideoPath);
       }
     } else {
-      // Subtitle atau file pendukung non-video
+      // Subtitle atau file pendukung non-video (di-serve via VPS / Media Endpoint)
       const subTargetUrl = `${WORKER_BASE_URL}/media/${key}`;
       console.log(`ℹ️ [BUNNY] Subtitle didaftarkan: ${subTargetUrl}`);
       return subTargetUrl;
@@ -378,7 +501,7 @@ function hasCommand(cmd) {
 let cachedNvencAvailable = null;
 function hasNvidiaNvenc() {
   if (cachedNvencAvailable !== null) return cachedNvencAvailable;
-  if (!hasCommand('nvidia-smi')) {
+  if (!hasCommand('ffmpeg') || !hasCommand('nvidia-smi')) {
     cachedNvencAvailable = false;
     return false;
   }
@@ -387,45 +510,9 @@ function hasNvidiaNvenc() {
     cachedNvencAvailable = false;
     return false;
   }
-
-  let enc = spawnSync('ffmpeg', ['-hide_banner', '-encoders'], { encoding: 'utf8' });
-  if (enc.stdout && enc.stdout.includes('h264_nvenc')) {
-    cachedNvencAvailable = true;
-    return true;
-  }
-
-  // Jika runner memiliki GPU NVIDIA tapi binary FFmpeg belum mendukung NVENC (misal di Ubuntu / Colab):
-  // Otomatis unduh & pasang pre-compiled BtbN FFmpeg NVENC Static ke /usr/local/bin!
-  if (process.platform === 'linux') {
-    try {
-      console.log('⚡ [AUTO-UPGRADE] Terdeteksi GPU NVIDIA tapi FFmpeg saat ini belum mendukung NVENC.');
-      console.log('⚡ Mengunduh & memasang BtbN FFmpeg NVENC Hardware Transcoder...');
-      execFileSync('bash', ['-c', `
-        set -e
-        mkdir -p /tmp/ffmpeg_btbn
-        cd /tmp/ffmpeg_btbn
-        wget -q -O ffmpeg.tar.xz https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
-        tar -xf ffmpeg.tar.xz --strip-components=1
-        sudo cp bin/ffmpeg /usr/local/bin/ffmpeg
-        sudo cp bin/ffprobe /usr/local/bin/ffprobe
-        sudo chmod +x /usr/local/bin/ffmpeg /usr/local/bin/ffprobe
-        cd /
-        rm -rf /tmp/ffmpeg_btbn
-      `], { stdio: 'inherit' });
-
-      enc = spawnSync('/usr/local/bin/ffmpeg', ['-hide_banner', '-encoders'], { encoding: 'utf8' });
-      cachedNvencAvailable = Boolean(enc.stdout && enc.stdout.includes('h264_nvenc'));
-      if (cachedNvencAvailable) {
-        console.log('✅ [AUTO-UPGRADE] FFmpeg NVENC GPU Hardware Acceleration BERHASIL DIAKTIFKAN!');
-      }
-      return cachedNvencAvailable;
-    } catch (e) {
-      console.warn('⚠️ Gagal auto-upgrade BtbN FFmpeg NVENC:', e.message);
-    }
-  }
-
-  cachedNvencAvailable = false;
-  return false;
+  const enc = spawnSync('ffmpeg', ['-hide_banner', '-encoders'], { encoding: 'utf8' });
+  cachedNvencAvailable = Boolean(enc.stdout && enc.stdout.includes('h264_nvenc'));
+  return cachedNvencAvailable;
 }
 
 // ==============================================================================
@@ -578,15 +665,207 @@ async function extractAndProcessSubtitleFromVideo(videoFilePath, {
   };
 }
 
+/**
+ * Jika video memiliki Dual/Multi-Audio (misal EMBER: English Dub + Japanese),
+ * remux lossless (-c copy) dalam ~2-5 detik agar hanya track Audio Jepang (jpn) yang dipakai.
+ */
+function ensureJapanesePrimaryAudio(videoFilePath, workDir) {
+  if (!hasCommand('ffprobe') || !hasCommand('ffmpeg')) return videoFilePath;
+
+  try {
+    const out = execFileSync('ffprobe', [
+      '-v', 'quiet',
+      '-print_format', 'json',
+      '-show_streams',
+      '-select_streams', 'a',
+      videoFilePath,
+    ], { encoding: 'utf8' });
+    const parsed = JSON.parse(out);
+    const audioStreams = parsed.streams || [];
+
+    if (audioStreams.length <= 1) return videoFilePath;
+
+    const jpnStream = audioStreams.find((s) => {
+      const lang = (s.tags?.language || '').toLowerCase();
+      const title = (s.tags?.title || '').toLowerCase();
+      return (
+        lang === 'jpn' ||
+        lang === 'ja' ||
+        lang === 'jap' ||
+        title.includes('japan') ||
+        title.includes('jpn') ||
+        title.includes('orig')
+      );
+    });
+
+    if (!jpnStream) {
+      console.log(`🔊 Terdeteksi ${audioStreams.length} track audio, namun track Japanese tidak bertag eksplisit. Mempertahankan file asli.`);
+      return videoFilePath;
+    }
+
+    const remuxPath = path.join(workDir, `jpn_audio_${path.basename(videoFilePath, path.extname(videoFilePath))}.mkv`);
+    console.log(`🔊 [DUAL-AUDIO DETECTED] Memilih track Audio Jepang (Stream #${jpnStream.index}, Codec: ${jpnStream.codec_name}) via lossless remux...`);
+    execFileSync('ffmpeg', [
+      '-y', '-v', 'error',
+      '-i', videoFilePath,
+      '-map', '0:v:0',
+      '-map', `0:${jpnStream.index}`,
+      '-c', 'copy',
+      '-disposition:a:0', 'default',
+      remuxPath,
+    ], { stdio: 'inherit' });
+
+    if (fs.existsSync(remuxPath) && fs.statSync(remuxPath).size > 5 * 1024 * 1024) {
+      const origMb = (fs.statSync(videoFilePath).size / (1024 * 1024)).toFixed(1);
+      const newMb = (fs.statSync(remuxPath).size / (1024 * 1024)).toFixed(1);
+      console.log(`✅ [DUAL-AUDIO] Remux audio Jepang selesai (${origMb} MB -> ${newMb} MB, 0% quality loss).`);
+      return remuxPath;
+    }
+  } catch (err) {
+    console.warn(`⚠️ [DUAL-AUDIO] Gagal remux audio Jepang (${err.message}). Menggunakan file asli.`);
+  }
+
+  return videoFilePath;
+}
+
 // ==============================================================================
-// SINGLE-FILE VIDEO INGESTION PIPELINE (HIGH-THROUGHPUT DIRECT MKV/MP4)
+// TRANSCODER MULTI-RESOLUTION HLS fMP4 SINGLE-FILE (4K / 1080p / 720p / 480p)
 // ==============================================================================
-// Transcoding HLS multi-res ditiadakan untuk kecepatan maksimal ribuan episode harian.
+function getVideoHeight(videoFilePath) {
+  if (!hasCommand('ffprobe')) return 1080;
+  try {
+    const out = execFileSync('ffprobe', [
+      '-v', 'error',
+      '-select_streams', 'v:0',
+      '-show_entries', 'stream=height',
+      '-of', 'csv=p=0',
+      videoFilePath,
+    ], { encoding: 'utf8' }).trim();
+    const h = parseInt(out, 10);
+    return Number.isNaN(h) || h <= 0 ? 1080 : h;
+  } catch {
+    return 1080;
+  }
+}
+
+function buildMultiResHlsFmp4(videoFilePath, outputDir) {
+  fs.mkdirSync(outputDir, { recursive: true });
+  const sourceHeight = getVideoHeight(videoFilePath);
+  const useGpu = hasNvidiaNvenc();
+
+  // Aturan No-Upscale Resolution Ladder
+  const allTiers = [
+    { name: '2160p', width: 3840, height: 2160, bitrate: '12000k', maxrate: '14000k', bufsize: '20000k', bandwidth: 13500000 },
+    { name: '1080p', width: 1920, height: 1080, bitrate: '4200k',  maxrate: '5000k',  bufsize: '7500k',  bandwidth: 4800000 },
+    { name: '720p',  width: 1280, height: 720,  bitrate: '2200k',  maxrate: '2600k',  bufsize: '4000k',  bandwidth: 2500000 },
+    { name: '480p',  width: 854,  height: 480,  bitrate: '1050k',  maxrate: '1300k',  bufsize: '2000k',  bandwidth: 1200000 },
+  ];
+
+  let activeTiers = allTiers.filter(t => t.height <= sourceHeight + 120);
+  if (activeTiers.length === 0) {
+    activeTiers = [allTiers[allTiers.length - 1]];
+  }
+
+  console.log(`🎬 Memulai Konversi Multi-Resolution HLS fMP4 Single-File (${useGpu ? 'GPU NVIDIA NVENC' : 'CPU libx264'})`);
+  console.log(`   Resolusi Sumber: ${sourceHeight}p -> Output Ladder: [${activeTiers.map(t => t.name).join(', ')}]`);
+
+  const absVideoPath = path.resolve(videoFilePath);
+
+  for (const tier of activeTiers) {
+    const playlistName = `${tier.name}.m3u8`;
+    const segmentFileName = `${tier.name}.m4s`;
+
+    const vCodecArgs = useGpu
+      ? ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '23']
+      : ['-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'fastdecode', '-crf', '23', '-threads', '0'];
+
+    const args = [
+      '-y', '-v', 'warning',
+      '-i', absVideoPath,
+      '-map', '0:v:0',
+      '-map', '0:a:0?',
+      '-vf', `scale=-2:${tier.height}`,
+      ...vCodecArgs,
+      '-b:v', tier.bitrate,
+      '-maxrate', tier.maxrate,
+      '-bufsize', tier.bufsize,
+      '-pix_fmt', 'yuv420p',
+      '-g', '48',
+      '-keyint_min', '48',
+      '-sc_threshold', '0',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      '-ac', '2',
+      '-af', 'aresample=async=1:first_pts=0',
+      '-max_muxing_queue_size', '2048',
+      '-f', 'hls',
+      '-hls_time', '6',
+      '-hls_list_size', '0',
+      '-hls_segment_type', 'fmp4',
+      '-hls_flags', 'single_file',
+      '-hls_fmp4_init_filename', segmentFileName,
+      '-hls_segment_filename', segmentFileName,
+      playlistName,
+    ];
+
+    console.log(`   ⚙️  Merender stream ${tier.name} (${segmentFileName})...`);
+    execFileSync('ffmpeg', args, { cwd: outputDir, stdio: 'inherit' });
+  }
+
+  // Bangun Master Playlist (master.m3u8)
+  const masterLines = ['#EXTM3U', '#EXT-X-VERSION:7'];
+  for (const tier of activeTiers) {
+    masterLines.push(
+      `#EXT-X-STREAM-INF:BANDWIDTH=${tier.bandwidth},RESOLUTION=${tier.width}x${tier.height},NAME="${tier.name}"`,
+      `${tier.name}.m3u8`
+    );
+  }
+
+  const masterPath = path.join(outputDir, 'master.m3u8');
+  fs.writeFileSync(masterPath, masterLines.join('\n') + '\n', 'utf8');
+  console.log(`✅ Master HLS Playlist siap: ${masterPath}`);
+
+  const outputFiles = fs.readdirSync(outputDir).map(f => path.join(outputDir, f));
+  console.log(`📋 File HLS yang dihasilkan (${outputFiles.length} file):`);
+  outputFiles.forEach(f => {
+    const s = fs.statSync(f);
+    console.log(`   • ${path.basename(f)} (${(s.size / (1024 * 1024)).toFixed(2)} MB)`);
+  });
+
+  return {
+    masterPath,
+    tiers: activeTiers.map(t => t.name),
+    files: outputFiles,
+  };
+}
 
 // ==============================================================================
 // SELECTIVE BATCH & SINGLE TORRENT DOWNLOADER (ARIA2C)
 // ==============================================================================
-function selectEpisodeFileIndexFromTorrent(torrentFilePath, targetEpNumber) {
+function extractSeasonFromPath(filePath) {
+  const sxe = String(filePath).match(/\bS0*(\d+)E\d+/i);
+  if (sxe) return parseInt(sxe[1], 10);
+  const seasonWord = String(filePath).match(/(?:^|[\/\\._\-\s\[(])Season\s*0*(\d+)(?:$|[\/\\._\-\s\]\)])/i);
+  if (seasonWord) return parseInt(seasonWord[1], 10);
+  const ordSeason = String(filePath).match(/(?:^|[\/\\._\-\s\[(])0*(\d+)(?:nd|rd|th)\s+Season/i);
+  if (ordSeason) return parseInt(ordSeason[1], 10);
+  const folderS = String(filePath).match(/[\/\\]S0*(\d+)[\/\\]/i);
+  if (folderS) return parseInt(folderS[1], 10);
+  return null;
+}
+
+function buildEpRegexes(targetEpNumber, targetSeasonNumber = 1) {
+  const padded = String(targetEpNumber).padStart(2, '0');
+  return [
+    new RegExp(`\\bS0*${targetSeasonNumber}E0*${targetEpNumber}(?:v\\d)?\\b`, 'i'),
+    new RegExp(`\\bS\\d+E0*${targetEpNumber}(?:v\\d)?\\b`, 'i'),
+    new RegExp(`\\b(?:ep|episode)\\.?\\s*0*${targetEpNumber}(?:v\\d)?\\b`, 'i'),
+    new RegExp(`(?<!S\\d{0,2})(?:-\\s*|\\s+)0*${targetEpNumber}(?:v\\d)?(?=\\s*[\\[\\(._]|$)`, 'i'),
+    new RegExp(`(?<![a-zA-Z0-9])0*${padded}(?:v\\d)?(?![a-zA-Z0-9])`),
+  ];
+}
+
+function selectEpisodeFileIndexFromTorrent(torrentFilePath, targetEpNumber, targetSeasonNumber = 1) {
   const out = execFileSync('aria2c', ['--show-files', torrentFilePath], { encoding: 'utf8' });
   const lines = out.split('\n');
   const candidates = [];
@@ -599,37 +878,134 @@ function selectEpisodeFileIndexFromTorrent(torrentFilePath, targetEpNumber) {
     const filePath = m[2].trim();
     const baseName = path.basename(filePath);
 
-    if (/\b(ncop|nced|pv|preview|cm|menu)\b/i.test(baseName)) continue;
+    if (/\b(ncop|nced|pv|preview|cm|menu|ova|special|recap)\b/i.test(baseName)) continue;
 
-    candidates.push({ fileIndex, filePath, baseName });
+    candidates.push({
+      fileIndex,
+      filePath,
+      baseName,
+      detectedSeason: extractSeasonFromPath(filePath),
+    });
   }
 
-  const padded = String(targetEpNumber).padStart(2, '0');
-  const epRegexes = [
-    // 1. Format S01E02 / S02E02 (paling spesifik)
-    new RegExp(`\\bS\\d+E0*${targetEpNumber}(?:v\\d)?\\b`, 'i'),
-    // 2. Format Episode 02 / Ep. 02
-    new RegExp(`\\b(?:ep|episode)\\.?\\s*0*${targetEpNumber}(?:v\\d)?\\b`, 'i'),
-    // 3. Format " - 02 " atau " 02 [1080p]" (abaikan S02 season)
-    new RegExp(`(?<!S\\d{0,2})(?:-\\s*|\\s+)0*${targetEpNumber}(?:v\\d)?(?=\\s*[\\[\\(._]|$)`, 'i'),
-    // 4. Standalone padded number (bukan bagian dari S02)
-    new RegExp(`(?<![a-zA-Z0-9])0*${padded}(?:v\\d)?(?![a-zA-Z0-9])`),
-  ];
+  const seasonsFound = new Set(candidates.map(c => c.detectedSeason).filter(Boolean));
+  let pool = candidates;
+
+  if (seasonsFound.has(targetSeasonNumber)) {
+    pool = candidates.filter(c => c.detectedSeason === targetSeasonNumber);
+  } else if (targetSeasonNumber > 1 && seasonsFound.size > 0) {
+    // Torrent memiliki tag season eksplisit (mis. hanya Season 1), tapi Season target tidak ada
+    return null;
+  }
+
+  const epRegexes = buildEpRegexes(targetEpNumber, targetSeasonNumber);
 
   for (const reg of epRegexes) {
-    const found = candidates.find(c => reg.test(c.baseName));
+    const found = pool.find(c => reg.test(c.baseName));
     if (found) return found;
   }
 
-  // Fallback berdasarkan urutan jika jumlah file sesuai
-  if (targetEpNumber >= 1 && targetEpNumber <= candidates.length) {
-    return candidates[targetEpNumber - 1];
+  // Fallback berdasarkan urutan dalam pool season yang sesuai
+  if (targetEpNumber >= 1 && targetEpNumber <= pool.length) {
+    return pool[targetEpNumber - 1];
   }
-  return candidates[0] || null;
+  return pool[0] || null;
 }
 
-function downloadFromNyaaWithAria2(magnetOrUrl, { isBatch = false, targetEpNumber = 1, downloadDir }) {
+async function ensureTorrentFile(magnetOrUrl, metaDir) {
+  fs.mkdirSync(metaDir, { recursive: true });
+  const existing = fs.readdirSync(metaDir).find(f => f.endsWith('.torrent'));
+  if (existing) {
+    return path.join(metaDir, existing);
+  }
+
+  if (/^https?:\/\//i.test(magnetOrUrl)) {
+    console.log(`⚡ Mengunduh file .torrent metadata secara langsung via HTTP...`);
+    const res = await fetch(magnetOrUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AnimeKuIngest/1.0)' },
+    });
+    if (!res.ok) {
+      throw new Error(`Gagal mengunduh file .torrent (HTTP ${res.status})`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 50 || buf[0] !== 0x64) {
+      throw new Error(`File .torrent tidak valid (${buf.length} bytes)`);
+    }
+    const outPath = path.join(metaDir, 'source.torrent');
+    fs.writeFileSync(outPath, buf);
+    console.log(`✅ File .torrent valid didapatkan (${(buf.length / 1024).toFixed(1)} KB)!`);
+    return outPath;
+  }
+
+  console.log(`📦 Mengambil metadata magnet via aria2c (--bt-metadata-only)...`);
+  execFileSync('aria2c', [
+    '-d', metaDir,
+    '--disable-ipv6=true',
+    '--bt-metadata-only=true',
+    '--bt-save-metadata=true',
+    '--bt-stop-timeout=180',
+    '--seed-time=0',
+    '--enable-dht=true',
+    magnetOrUrl,
+  ], { stdio: 'inherit' });
+
+  const torrentFile = fs.readdirSync(metaDir).find(f => f.endsWith('.torrent'));
+  if (!torrentFile) {
+    throw new Error('Gagal mendapatkan file metadata .torrent dari magnet Batch.');
+  }
+  return path.join(metaDir, torrentFile);
+}
+
+function findVideosRecursive(dir) {
+  if (!fs.existsSync(dir)) return [];
+  let results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory() && entry.name !== '_meta') {
+      results = results.concat(findVideosRecursive(full));
+    } else if (/\.(mkv|mp4|webm)$/i.test(entry.name)) {
+      results.push({ path: full, size: fs.statSync(full).size });
+    }
+  }
+  return results;
+}
+
+function pickMatchingVideoFile(videos, targetEpNumber, expectedFileName = null, targetSeasonNumber = 1) {
+  if (!videos || videos.length === 0) return null;
+
+  if (expectedFileName) {
+    const exactMatch = videos.find(v => path.basename(v.path) === expectedFileName);
+    if (exactMatch && exactMatch.size > 5 * 1024 * 1024) {
+      console.log(`🎯 [EXACT MATCH] Memilih file: "${path.basename(exactMatch.path)}" (${(exactMatch.size / (1024 * 1024)).toFixed(2)} MB)`);
+      return exactMatch.path;
+    }
+  }
+
+  const withSeason = videos.map(v => ({ ...v, detectedSeason: extractSeasonFromPath(v.path) }));
+  const seasonsFound = new Set(withSeason.map(v => v.detectedSeason).filter(Boolean));
+  let pool = withSeason;
+  if (seasonsFound.has(targetSeasonNumber)) {
+    pool = withSeason.filter(v => v.detectedSeason === targetSeasonNumber);
+  } else if (targetSeasonNumber > 1 && seasonsFound.size > 0) {
+    return null;
+  }
+
+  const epRegexes = buildEpRegexes(targetEpNumber, targetSeasonNumber);
+
+  for (const reg of epRegexes) {
+    const matched = pool.find(v => reg.test(path.basename(v.path)) && v.size > 5 * 1024 * 1024);
+    if (matched) {
+      console.log(`🎯 [EPISODE MATCH] Memilih file sesuai S${targetSeasonNumber} Ep ${targetEpNumber}: "${path.basename(matched.path)}" (${(matched.size / (1024 * 1024)).toFixed(2)} MB)`);
+      return matched.path;
+    }
+  }
+
+  return null;
+}
+
+async function downloadFromNyaaWithAria2(magnetOrUrl, { isBatch = false, targetEpNumber = 1, targetSeasonNumber = 1, downloadDir, torrentFilePath = null }) {
   fs.mkdirSync(downloadDir, { recursive: true });
+  let expectedFileName = null;
 
   // JALUR KHUSUS DONGHUA TENCENT VIDEO / WETV SVIP (yt-dlp)
   if (/v\.qq\.com|wetv\.vip|bilibili\.com/i.test(magnetOrUrl)) {
@@ -658,119 +1034,92 @@ function downloadFromNyaaWithAria2(magnetOrUrl, { isBatch = false, targetEpNumbe
     }
 
     if (!isBatch) {
-      console.log(`⬇️  Mengunduh Single Episode via aria2c (TCP Tracker Booster + Direct Torrent)...`);
-      
-      let targetFileOrMagnet = magnetOrUrl;
-      const hashMatch = magnetOrUrl.match(/urn:btih:([a-fA-F0-9]{40})/i);
-      if (hashMatch) {
-        const infoHash = hashMatch[1].toUpperCase();
-        const torrentCachePath = path.join(downloadDir, `${infoHash}.torrent`);
-        
-        // Hapus cache lama jika rusak/bukan torrent
-        if (fs.existsSync(torrentCachePath)) {
-          const s = fs.statSync(torrentCachePath).size;
-          const head = fs.readFileSync(torrentCachePath).slice(0, 50).toString();
-          if (s < 2000 || head.includes('<html') || head.includes('<!DOCTYPE')) {
-            try { fs.unlinkSync(torrentCachePath); } catch (_) {}
-          }
-        }
-
-        if (!fs.existsSync(torrentCachePath)) {
-          console.log(`⚡ Mengunduh file .torrent resmi untuk bypass limit DHT Google Colab...`);
-          const torrentMirrors = [
-            `https://itorrents.org/torrent/${infoHash}.torrent`,
-            `https://itorrents.org/torrent/${infoHash.toLowerCase()}.torrent`,
-          ];
-          for (const mirror of torrentMirrors) {
-            try {
-              execFileSync('curl', [
-                '-sL',
-                '-A', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-                '--max-time', '8',
-                mirror,
-                '-o', torrentCachePath
-              ]);
-              if (fs.existsSync(torrentCachePath)) {
-                const s = fs.statSync(torrentCachePath).size;
-                const head = fs.readFileSync(torrentCachePath).slice(0, 50).toString();
-                if (s > 2000 && head.startsWith('d') && !head.includes('<html') && !head.includes('<!DOCTYPE')) {
-                  console.log(`✅ File .torrent resmi valid didapatkan (${(s / 1024).toFixed(1)} KB)!`);
-                  break;
-                } else {
-                  try { fs.unlinkSync(torrentCachePath); } catch (_) {}
-                }
-              }
-            } catch (_) {}
-          }
-        }
-
-        if (fs.existsSync(torrentCachePath)) {
-          targetFileOrMagnet = torrentCachePath;
-        } else {
-          console.log(`ℹ️ Menggunakan Direct Magnet Link dengan TCP Tracker Booster...`);
-          targetFileOrMagnet = magnetOrUrl;
-        }
-      }
-
-      const tcpTrackers = [
-        'http://nyaa.tracker.wf:7777/announce',
-        'http://tracker.opentrackr.org:1337/announce',
-        'http://p4p.arenabg.com:1337/announce',
-        'http://open.acgnxtracker.com:80/announce',
-        'https://tracker.tamersunion.org:443/announce',
-        'http://tracker.rensite.net:80/announce',
-        'http://tracker.files.fm:6969/announce'
-      ].join(',');
-
+      console.log(`⬇️  Mengunduh Single Episode via aria2c (16-thread + tracker opt)...`);
       execFileSync('aria2c', [
         '-d', downloadDir,
         '-x', '16',
         '-s', '16',
         '-j', '16',
+        '--disable-ipv6=true',
         '--seed-time=0',
-        '--summary-interval=3',
-        '--file-allocation=none',
-        '--bt-stop-timeout=600',
+        '--summary-interval=5',
+        '--bt-stop-timeout=300',
         '--bt-tracker-connect-timeout=10',
         '--bt-tracker-timeout=15',
-        '--bt-tracker=' + tcpTrackers,
         '--enable-dht=true',
-        '--bt-save-metadata=true',
-        targetFileOrMagnet,
-      ], { stdio: 'inherit' });
-    } else {
-      console.log(`📦 Sumber bertipe BATCH! Mengambil metadata daftar file terlebih dahulu (--bt-metadata-only)...`);
-      const metaDir = path.join(downloadDir, '_meta');
-      fs.mkdirSync(metaDir, { recursive: true });
-
-      execFileSync('aria2c', [
-        '-d', metaDir,
-        '--bt-metadata-only=true',
-        '--bt-save-metadata=true',
-        '--bt-stop-timeout=180',
-        '--seed-time=0',
-        '--enable-dht=true',
+        '--dht-listen-port=6881',
         magnetOrUrl,
       ], { stdio: 'inherit' });
+    } else {
+      // BATCH DOWNLOAD-ONCE CACHE: Unduh seluruh batch 1x saja, lalu proses 1-per-1 episode!
+      const batchKey = crypto.createHash('sha1').update(String(magnetOrUrl)).digest('hex').slice(0, 12);
+      const batchCacheRoot = path.join(os.tmpdir(), 'animeku_batch_cache');
+      const batchDir = path.join(batchCacheRoot, batchKey);
+      const batchMetaDir = path.join(batchDir, '_meta');
+      const batchFilesDir = path.join(batchDir, 'files');
+      const batchMarker = path.join(batchDir, '.batch_complete');
 
-      const torrentFile = fs.readdirSync(metaDir).find(f => f.endsWith('.torrent'));
-      if (!torrentFile) {
-        throw new Error('Gagal mendapatkan file metadata .torrent dari magnet Batch.');
-      }
+      const fullTorrentPath = (torrentFilePath && fs.existsSync(torrentFilePath))
+        ? torrentFilePath
+        : await ensureTorrentFile(magnetOrUrl, batchMetaDir);
 
-      const fullTorrentPath = path.join(metaDir, torrentFile);
-      const selected = selectEpisodeFileIndexFromTorrent(fullTorrentPath, targetEpNumber);
+      const selected = selectEpisodeFileIndexFromTorrent(fullTorrentPath, targetEpNumber, targetSeasonNumber);
       if (!selected) {
-        throw new Error(`Tidak ditemukan file video untuk Episode ${targetEpNumber} di dalam paket Batch.`);
+        throw new Error(`Tidak ditemukan file video untuk Season ${targetSeasonNumber} Episode ${targetEpNumber} di dalam paket Batch.`);
+      }
+      expectedFileName = selected.baseName;
+
+      if (!fs.existsSync(batchMarker)) {
+        // Bersihkan cache batch anime lain yang lebih lama agar disk runner tetap lega
+        if (fs.existsSync(batchCacheRoot)) {
+          for (const entry of fs.readdirSync(batchCacheRoot, { withFileTypes: true })) {
+            if (entry.isDirectory() && entry.name !== batchKey) {
+              try {
+                fs.rmSync(path.join(batchCacheRoot, entry.name), { recursive: true, force: true });
+                console.log(`🧹 [BATCH CACHE] Membersihkan cache batch lama: ${entry.name}`);
+              } catch (_) {}
+            }
+          }
+        }
+
+        fs.mkdirSync(batchFilesDir, { recursive: true });
+        console.log(`📦 [BATCH CACHE] Mengunduh seluruh paket batch SEKALI SAJA ke cache lokal (${batchKey})...`);
+        console.log(`   Selanjutnya Episode 1..N akan langsung diproses 1-per-1 dari cache tanpa download ulang!`);
+        execFileSync('aria2c', [
+          '-d', batchFilesDir,
+          '-x', '16',
+          '-s', '16',
+          '-j', '16',
+          '--disable-ipv6=true',
+          '--file-allocation=none',
+          '--seed-time=0',
+          '--summary-interval=5',
+          '--bt-stop-timeout=300',
+          '--bt-tracker-connect-timeout=10',
+          '--bt-tracker-timeout=15',
+          '--enable-dht=true',
+          fullTorrentPath,
+        ], { stdio: 'inherit' });
+        fs.writeFileSync(batchMarker, new Date().toISOString(), 'utf8');
+        console.log(`✅ [BATCH CACHE] Seluruh file batch selesai diunduh ke cache lokal!`);
+      } else {
+        console.log(`⚡ [BATCH CACHE HIT] Menggunakan paket batch yang sudah terunduh (${batchKey}) — 0 detik download!`);
       }
 
-      let selectedBaseName = selected.baseName;
-      console.log(`🎯 Selective Batch Download: Memilih File Index #${selected.fileIndex} -> "${selected.baseName}"`);
+      const cachedVideos = findVideosRecursive(batchFilesDir);
+      const cachedMatch = pickMatchingVideoFile(cachedVideos, targetEpNumber, expectedFileName, targetSeasonNumber);
+      if (cachedMatch) {
+        return { filePath: cachedMatch, fromBatchCache: true };
+      }
+
+      // Fallback jika file episode ini sudah terhapus dari cache sebelumnya (misal re-ingest episode lama)
+      console.log(`🎯 File Ep ${targetEpNumber} tidak ada di cache (mungkin sudah diproses & dibersihkan). Mengunduh selektif File Index #${selected.fileIndex} -> "${selected.baseName}"`);
       execFileSync('aria2c', [
         '-d', downloadDir,
         '-x', '16',
         '-s', '16',
         '-j', '16',
+        '--disable-ipv6=true',
         '--file-allocation=none',
         '--seed-time=0',
         '--summary-interval=5',
@@ -781,31 +1130,19 @@ function downloadFromNyaaWithAria2(magnetOrUrl, { isBatch = false, targetEpNumbe
     }
   }
 
-  // Temukan file video yang valid di dalam downloadDir
-  const findVideosRecursive = (dir) => {
-    let results = [];
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory() && entry.name !== '_meta') {
-        results = results.concat(findVideosRecursive(full));
-      } else if (/\.(mkv|mp4|webm)$/i.test(entry.name)) {
-        results.push({ path: full, size: fs.statSync(full).size });
-      }
-    }
-    return results;
-  };
-
   const videos = findVideosRecursive(downloadDir);
   if (videos.length === 0) {
     throw new Error('File video (.mkv/.mp4) tidak ditemukan setelah proses download selesai.');
   }
 
-  // Filter file yang ukurannya valid (> 20 MB) agar tidak membaca sparse empty file
-  const validVideos = videos.filter(v => v.size > 20 * 1024 * 1024).sort((a, b) => b.size - a.size);
-  if (validVideos.length > 0) {
-    return validVideos[0].path;
+  const picked = pickMatchingVideoFile(videos, targetEpNumber, expectedFileName, targetSeasonNumber);
+  if (picked) {
+    return { filePath: picked, fromBatchCache: false };
   }
-  return videos.sort((a, b) => b.size - a.size)[0].path;
+
+  const validVideos = videos.filter(v => v.size > 20 * 1024 * 1024).sort((a, b) => b.size - a.size);
+  const fallbackPath = validVideos.length > 0 ? validVideos[0].path : videos.sort((a, b) => b.size - a.size)[0].path;
+  return { filePath: fallbackPath, fromBatchCache: false };
 }
 
 // ==============================================================================
@@ -837,24 +1174,26 @@ async function handleSearchNyaa(options) {
     animeRow?.category === 'western' ||
     Boolean(WESTERN_ALIAS_REGISTRY[slugKey]);
 
+  const targetSeason = options.season ? parseInt(options.season, 10) : 1;
+  const providerPref = (options.provider || 'all').toLowerCase();
   const d = isWestern
     ? await searchWesternScene({
         queryOrSlug: animeSlug,
         animeRow,
-        season: options.season ? parseInt(options.season, 10) : 1,
+        season: targetSeason,
         epNumber,
         mode,
       })
-    : await searchNyaaLocalOrCloud({
+    : await searchAnimeMultiProvider(null, {
         queryOrSlug: animeSlug,
-        animeRow,
         epNumber,
+        season: targetSeason,
         mode,
+        providerPreference: providerPref,
       });
   console.log('----------------------------------------------------------------------');
-  console.log(`Anime          : ${d.anime_title} (${d.category.toUpperCase()})`);
-  console.log(`Alias Dicoba   : ${d.aliases_tried.join(' | ')}`);
-  console.log(`Alias Cocok    : ${d.matched_alias || '-'}`);
+  console.log(`Anime          : ${d.anime_title} (${(d.category || 'anime').toUpperCase()})`);
+  console.log(`Provider Aktif : ${(d.providers_responded || []).join(', ').toUpperCase() || 'MULTI-PROVIDER'}`);
   console.log(`Total Kandidat : ${d.total_found} torrent aktif`);
   console.log('----------------------------------------------------------------------');
 
@@ -863,7 +1202,7 @@ async function handleSearchNyaa(options) {
     console.log(`\n🥇 REKOMENDASI #1 TERBAIK (SKOR: ${r.score} POIN):`);
     console.log(`   Judul Rilis  : ${r.title}`);
     console.log(`   Grup & Tipe  : [${r.release_group}] • ${r.type.toUpperCase()} ${r.batch_range ? `(Ep ${r.batch_range.start}-${r.batch_range.end})` : ''}`);
-    console.log(`   Resolusi     : ${r.resolution} (Single-File Direct Video)`);
+    console.log(`   Resolusi     : ${r.resolution} -> Output HLS Ladder: [${r.output_resolutions.join(', ')}]`);
     console.log(`   Strategi Sub : ${r.has_sub_indo ? '✅ ADA SUB INDO BAWAAN (Extract Indo)' : '🎭 ENGLISH SUB -> ANIMEKU SMART FANSUB TRANSLATE'}`);
     console.log(`   Ukuran & Seed: ${r.size} • ${r.seeders} Seeders`);
     console.log(`   Rincian Skor : ${r.score_breakdown.join(' | ')}`);
@@ -893,46 +1232,63 @@ async function handleSearchNyaa(options) {
 async function handleAutoIngestNyaa(options) {
   const animeSlug = options.anime || options.slug;
   const epNumber = parseInt(options.ep || options.episode || '1', 10);
-  const mode = 'direct';
+  const seasonNumber = options.season ? parseInt(options.season, 10) : 1;
+  const mode = (options.mode || 'hls').toLowerCase(); // 'hls' | 'direct'
   const isDryRun = !!options['dry-run'];
-  const jobId = options['job-id'] || options.jobId || options.job_id || process.env.JOB_ID || null;
+  const jobId = options['job-id'] || options.jobId || process.env.JOB_ID || null;
 
   if (!animeSlug) {
-    console.log('🤖 Parameter --anime kosong. Mengalihkan otomatis ke Worker Daemon untuk mengklaim job dari Admin Panel...');
-    return handleWorkerDaemon({ once: true, ...options });
+    console.error('❌ Parameter --anime <slug> wajib diisi! Contoh: node backend/scripts/ingest.js auto-ingest --anime solo-leveling --ep 1');
+    process.exit(1);
   }
 
-  // 1. Dapatkan metadata anime (prioritas: jobData -> Worker API -> D1 query)
-  const anime = await getAnimeDetails(animeSlug, options);
-  const genres = (() => {
+  // 1. Cari anime di D1
+  let anime = null;
+  const animes = await executeD1Query('SELECT id, title, title_japanese, slug, category, genres, poster_url, banner_url FROM animes WHERE slug = ? OR id = ?', [animeSlug, animeSlug]).catch(() => []);
+  if (animes && animes.length) {
+    anime = animes[0];
+  } else {
     try {
-      return typeof anime.genres === 'string' ? JSON.parse(anime.genres || '[]') : (anime.genres || []);
-    } catch {
-      return [];
-    }
+      const res = await fetch(`${WORKER_BASE_URL}/api/v1/anime/${encodeURIComponent(animeSlug)}`);
+      if (res.ok) {
+        const json = await res.json();
+        if (json.data) anime = json.data;
+      }
+    } catch (_) {}
+  }
+  if (!anime) {
+    anime = {
+      id: animeSlug,
+      title: animeSlug.replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase()),
+      slug: animeSlug,
+      category: 'anime',
+      genres: '[]',
+    };
+  }
+  const genres = (() => {
+    try { return JSON.parse(anime.genres || '[]'); } catch { return []; }
   })();
 
-  await reportJobProgress(jobId, { status: 'downloading', percent: 10, log: `Memulai download episode ${epNumber} untuk ${anime.title}` });
+  await reportJobProgress(jobId, { status: 'downloading', percent: 10, log: `Memulai download episode ${epNumber} (Season ${seasonNumber}) untuk ${anime.title}` });
 
   // 2. Cari kandidat terbaik di Nyaa.si jika magnet tidak diberikan langsung
   let candidate = null;
-  let candidateMagnet = options.magnet || options.url;
-  if (candidateMagnet && candidateMagnet.includes('9ad49d790050e74ca815e1e9d4056dbbee27a52d') && epNumber !== 1) {
-    console.log(`⚠️ Magnet job terdeteksi preset generik Ep 1. Mencari rujukan torrent resmi Episode ${epNumber} secara live di Nyaa.si...`);
-    candidateMagnet = null;
-  }
-
-  if (candidateMagnet) {
+  if (options.magnet || options.url) {
     candidate = {
-      title: options.title || `${anime.title} - Episode ${epNumber}`,
-      magnet: candidateMagnet,
+      title: options.title || `${anime.title} - ${seasonNumber > 1 ? `Season ${seasonNumber} ` : ''}Episode ${epNumber}`,
+      magnet: options.magnet || options.url,
       type: options.batch ? 'batch' : 'single',
       resolution: '1080p',
       output_resolutions: ['1080p', '720p', '480p'],
       sub_strategy: 'extract_indo',
     };
   } else {
-    const searchData = await handleSearchNyaa({ anime: anime.slug, ep: epNumber, mode: 'any' });
+    const searchData = await handleSearchNyaa({
+      anime: anime.slug,
+      ep: epNumber,
+      season: seasonNumber,
+      mode: options.batch ? 'batch' : (options.mode || 'any'),
+    });
     candidate = searchData.recommended;
     if (!candidate) {
       await reportJobProgress(jobId, { status: 'failed', percent: 0, log: `Tidak ditemukan sumber di Nyaa.si untuk ${anime.title} Episode ${epNumber}` });
@@ -949,13 +1305,17 @@ async function handleAutoIngestNyaa(options) {
   try {
     await reportJobProgress(jobId, { status: 'downloading', percent: 25, log: `Mengunduh video via aria2c: ${candidate.title}` });
 
-    // 3. Download Video via aria2c (Single atau Selective File dari Batch)
-    const videoFilePath = downloadFromNyaaWithAria2(candidate.magnet, {
+    // 3. Download Video via aria2c (Single atau Batch Cache 1x Download)
+    const dlResult = await downloadFromNyaaWithAria2(candidate.magnet, {
       isBatch: candidate.type === 'batch',
       targetEpNumber: epNumber,
+      targetSeasonNumber: seasonNumber,
       downloadDir: path.join(workDir, 'dl'),
+      torrentFilePath: options.torrentFilePath || null,
     });
-    console.log(`✅ Video berhasil diunduh: ${videoFilePath}`);
+    const videoFilePath = typeof dlResult === 'string' ? dlResult : dlResult.filePath;
+    const fromBatchCache = typeof dlResult === 'object' && !!dlResult.fromBatchCache;
+    console.log(`✅ Video siap diproses: ${videoFilePath}`);
 
     await reportJobProgress(jobId, { status: 'extracting_sub', percent: 50, log: `Video berhasil diunduh. Mengekstrak subtitle & audio stream...` });
 
@@ -971,36 +1331,78 @@ async function handleAutoIngestNyaa(options) {
 
     await reportJobProgress(jobId, { status: 'uploading', percent: 65, log: `Mengunggah subtitle ke ${STORAGE_DRIVER.toUpperCase()}...` });
 
-    // 5. Upload Subtitle (.id.ass & .en.ass) ke Storage (Standarisasi: Di dalam folder episode)
-    const basePrefix = `${anime.category}/${anime.slug}/ep-${epNumber}`;
+    const basePrefix = seasonNumber > 1
+      ? `${anime.category}/${anime.slug}/s${seasonNumber}-ep-${epNumber}`
+      : `${anime.category}/${anime.slug}/ep-${epNumber}`;
     let subIndoUrl = null;
     const availableSubs = ['id'];
+
+    await reportJobProgress(jobId, { status: mode === 'hls' ? 'transcoding' : 'uploading', percent: 75, log: `Memproses encoding video (${mode.toUpperCase()})...` });
+
+    // 5. Konversi Multi-Resolution HLS fMP4 Single-File atau Direct Upload (Dengan Circuit-Breaker Fallback)
+    const uploadVideoPath = ensureJapanesePrimaryAudio(videoFilePath, workDir);
+    let streamUrl = '';
+    const properTitle = seasonNumber > 1
+      ? `${anime.title || anime.slug} - Season ${seasonNumber} Episode ${epNumber}`
+      : `${anime.title || anime.slug} - Episode ${epNumber}`;
+
+    if (mode === 'hls' && hasCommand('ffmpeg')) {
+      try {
+        const hlsDir = path.join(workDir, 'hls');
+        const hlsBuild = buildMultiResHlsFmp4(uploadVideoPath, hlsDir);
+
+        for (const fileFullPath of hlsBuild.files) {
+          const fileName = path.basename(fileFullPath);
+          await uploadToStorage(`${basePrefix}/${fileName}`, fileFullPath);
+        }
+        streamUrl = `${MEDIA_BASE_URL}/${basePrefix}/master.m3u8`;
+      } catch (hlsErr) {
+        console.warn(`⚠️ HLS transcoding gagal (${hlsErr.message}). Mengaktifkan circuit-breaker fallback ke Direct MKV/MP4...`);
+        const ext = path.extname(uploadVideoPath).replace('.', '') || 'mkv';
+        const videoKey = `${basePrefix}/video.${ext}`;
+        streamUrl = await uploadToStorage(videoKey, uploadVideoPath, null, properTitle, anime.title || anime.slug);
+      }
+    } else {
+      const ext = path.extname(uploadVideoPath).replace('.', '') || 'mkv';
+      const videoKey = `${basePrefix}/video.${ext}`;
+      streamUrl = await uploadToStorage(videoKey, uploadVideoPath, null, properTitle, anime.title || anime.slug);
+    }
+
+    // 6. Upload Subtitle (.id.ass & .en.ass) ke Bunny Stream Captions API atau Storage
+    await reportJobProgress(jobId, { status: 'uploading', percent: 85, log: `Mengunggah subtitle ke ${STORAGE_DRIVER.toUpperCase()}...` });
+    const bunnyVideoGuid = STORAGE_DRIVER === 'bunny'
+      ? (streamUrl.match(/\.b-cdn\.net\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)?.[1] || null)
+      : null;
+
     if (subResult.subIndoPath && fs.existsSync(subResult.subIndoPath)) {
-      const subIndoKey = `${basePrefix}/sub.id.ass`;
-      subIndoUrl = await uploadToStorage(subIndoKey, subResult.subIndoPath);
+      if (bunnyVideoGuid) {
+        subIndoUrl = await uploadCaptionToBunny(bunnyVideoGuid, subResult.subIndoPath, 'id', 'Bahasa Indonesia');
+      } else {
+        const subIndoKey = `${basePrefix}/sub.id.ass`;
+        subIndoUrl = await uploadToStorage(subIndoKey, subResult.subIndoPath);
+      }
     }
     if (subResult.subEngPath && fs.existsSync(subResult.subEngPath)) {
-      const subEngKey = `${basePrefix}/sub.en.ass`;
-      await uploadToStorage(subEngKey, subResult.subEngPath);
+      if (bunnyVideoGuid) {
+        await uploadCaptionToBunny(bunnyVideoGuid, subResult.subEngPath, 'en', 'English');
+      } else {
+        const subEngKey = `${basePrefix}/sub.en.ass`;
+        await uploadToStorage(subEngKey, subResult.subEngPath);
+      }
       availableSubs.push('en');
     }
 
-    // 6. SINGLE-FILE DIRECT VIDEO UPLOAD (High-Throughput Unlimited Pipeline)
-    await reportJobProgress(jobId, { status: 'uploading', percent: 75, log: `Mengunggah Single-File video utuh ke ${STORAGE_DRIVER.toUpperCase()}...` });
-    const ext = path.extname(videoFilePath).replace('.', '') || 'mkv';
-    const videoKey = `${basePrefix}/video.${ext}`;
-    const streamUrl = await uploadToStorage(videoKey, videoFilePath);
+    await reportJobProgress(jobId, { status: 'uploading', percent: 90, log: `Mendaftarkan episode ke database Cloudflare D1...` });
 
-    await reportJobProgress(jobId, { status: 'uploading', percent: 90, log: 'Mendaftarkan episode ke database PostgreSQL...' });
-
-    // 7. Registrasi ke Database PostgreSQL via Webhook /api/v1/internal/ingest
+    // 7. Registrasi ke Database D1 via Webhook /api/v1/internal/ingest
     const webhookRes = await fetch(`${WORKER_BASE_URL}/api/v1/internal/ingest`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         anime_slug: anime.slug,
+        season_number: seasonNumber,
         episode_number: epNumber,
-        title: `Episode ${epNumber}`,
+        title: seasonNumber > 1 ? `Season ${seasonNumber} - Episode ${epNumber}` : `Episode ${epNumber}`,
         server_r2_url: streamUrl,
         sub_url: subIndoUrl,
         sub_type: subIndoUrl ? 'external' : 'embedded',
@@ -1010,10 +1412,10 @@ async function handleAutoIngestNyaa(options) {
       }),
     });
     const webhookJson = await webhookRes.json();
-    console.log(`\n🎉 AUTO-INGEST SELESAI: ${anime.title} Episode ${epNumber}`);
+    console.log(`\n🎉 AUTO-INGEST SELESAI: ${anime.title} ${seasonNumber > 1 ? `Season ${seasonNumber} ` : ''}Episode ${epNumber}`);
     console.log(`   • Stream URL : ${streamUrl}`);
     console.log(`   • Sub Indo   : ${subIndoUrl || 'Embedded'}`);
-    console.log(`   • Status DB  : ${webhookJson.message}\n`);
+    console.log(`   • Status D1  : ${webhookJson.message}\n`);
 
     await reportJobProgress(jobId, {
       status: 'completed',
@@ -1022,6 +1424,13 @@ async function handleAutoIngestNyaa(options) {
       streamUrl,
       subIndoUrl
     });
+
+    if (fromBatchCache && videoFilePath && fs.existsSync(videoFilePath)) {
+      try {
+        fs.rmSync(videoFilePath, { force: true });
+        console.log(`🧹 [BATCH CACHE] File episode selesai diunggah & dibersihkan dari cache: ${path.basename(videoFilePath)}`);
+      } catch (_) {}
+    }
   } catch (err) {
     await reportJobProgress(jobId, {
       status: 'failed',
@@ -1030,56 +1439,266 @@ async function handleAutoIngestNyaa(options) {
     });
     throw err;
   } finally {
-    // 8. Bersihkan disk sementara (Penting untuk Rolling Loop di Vast.ai / GitHub Actions!)
-    fs.rmSync(workDir, { recursive: true, force: true });
+    // 8. Bersihkan disk sementara (Penting untuk Rolling Loop di Vast.ai / GitHub Actions / Google Colab!)
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      console.log(`🧹 [CLEANUP] Disk storage episode lokal dibersihkan: ${workDir}`);
+    } catch (cleanErr) {
+      console.warn(`⚠️ Gagal membersihkan folder temporary ${workDir}: ${cleanErr.message}`);
+    }
   }
 }
 
 // ==============================================================================
-// COMMAND 3: ROLLING LOOP BATCH 1 SEASON PENUH (--range 1-12)
+// COMMAND 3A: PROSES 1 PAKET TORRENT BATCH (5GB - 30GB ROLLING FILE SELECTION)
+// Digunakan ketika terdapat 1 file/magnet torrent Batch yang memuat banyak episode
 // ==============================================================================
 async function handleBatchSeasonRolling(options) {
   const animeSlug = options.anime || options.slug;
+  const seasonNumber = options.season ? parseInt(options.season, 10) : 1;
+  const rangeStr = (options.range || '').trim();
+  const isAll = !rangeStr || rangeStr.toLowerCase() === 'all';
+  const mode = options.mode || 'direct';
+  const isDryRun = !!options['dry-run'];
+  const skipExisting = options['skip-existing'] || options.skipExisting || false;
+  let customMagnet = options.magnet || options.url || null;
+
+  if (!animeSlug) {
+    console.error('❌ Parameter --anime <slug> wajib diisi! Contoh: --anime solo-leveling');
+    process.exit(1);
+  }
+
+  let startEp = null;
+  let endEp = null;
+  if (!isAll && rangeStr.includes('-')) {
+    const parts = rangeStr.split('-').map(n => parseInt(n.trim(), 10));
+    startEp = isNaN(parts[0]) ? null : parts[0];
+    endEp = isNaN(parts[1]) ? null : parts[1];
+  }
+
+  let batchCandidate = null;
+  if (customMagnet) {
+    batchCandidate = {
+      title: `${animeSlug} Season ${seasonNumber} Batch (Manual Input)`,
+      magnet: customMagnet,
+      type: 'batch',
+      resolution: '1080p',
+    };
+  } else {
+    const searchData = await handleSearchNyaa({ anime: animeSlug, season: seasonNumber, mode: 'batch' });
+    batchCandidate = searchData.recommended || searchData.batch_candidates?.[0];
+  }
+
+  if (!batchCandidate) {
+    if (options.strategy === 'batch') {
+      console.error(`❌ Tidak ditemukan paket torrent Batch di Nyaa.si untuk "${animeSlug}" Season ${seasonNumber}.`);
+      process.exit(1);
+    }
+    console.log(`\nℹ️ Tidak ditemukan paket torrent Batch tunggal (5GB+) untuk "${animeSlug}" Season ${seasonNumber}.`);
+    console.log(`🔄 Mengalihkan otomatis ke mode MULTI-SELECT (Mencari dan memproses episode ${startEp || 1} s/d ${endEp || 12} secara individual)...\n`);
+    return await handleMultiSelectEpisodic(options);
+  }
+
+  let firstEp = startEp || batchCandidate.batch_range?.start || 1;
+  let lastEp = endEp || batchCandidate.batch_range?.end || 12;
+
+  // 1. Cek episode yang sudah ada jika skip-existing aktif (sesuai season)
+  const existingEpisodes = new Set();
+  if (skipExisting) {
+    try {
+      const checkRes = await fetch(`${WORKER_BASE_URL}/api/v1/anime/${encodeURIComponent(animeSlug)}`);
+      if (checkRes.ok) {
+        const checkJson = await checkRes.json();
+        if (checkJson.data && Array.isArray(checkJson.data.episodes)) {
+          for (const ep of checkJson.data.episodes) {
+            const epSeason = ep.season_number || 1;
+            if (epSeason === seasonNumber) {
+              existingEpisodes.add(ep.episode_number);
+            }
+          }
+          console.log(`ℹ️ [SKIP-EXISTING] Terdeteksi ${existingEpisodes.size} episode Season ${seasonNumber} sudah terdaftar di database D1.`);
+        }
+      }
+    } catch (checkErr) {
+      console.warn(`⚠️ Gagal memeriksa episode existing (${checkErr.message}), proses tetap lanjut.`);
+    }
+  }
+
+  // 2. Siapkan folder cache metadata batch agar unduh .torrent hanya 1 KALI saja untuk seluruh season
+  const batchMetaDir = fs.mkdtempSync(path.join(os.tmpdir(), `animeku_batch_meta_${animeSlug}_`));
+  let cachedTorrentPath = null;
+
+  try {
+    console.log(`\n======================================================================`);
+    console.log(`📦 MEMULAI ROLLING BATCH INGEST: ${animeSlug} (Episode ${firstEp} s/d ${lastEp})`);
+    console.log(`   Torrent Batch: ${batchCandidate.title}`);
+    console.log(`   Storage      : ${STORAGE_DRIVER.toUpperCase()} (${MEDIA_BASE_URL})`);
+    console.log(`   Mode         : ${mode.toUpperCase()} (Direct Single-File Fast Ingest)`);
+    console.log(`   Skip Existing: ${skipExisting ? 'AKTIF (Otomatis lewati episode yang sudah terbit)' : 'NONAKTIF'}`);
+    console.log(`======================================================================\n`);
+
+    // Pra-unduh metadata torrent batch 1 kali di awal
+    if (!isDryRun && hasCommand('aria2c') && !/v\.qq\.com|wetv\.vip/i.test(batchCandidate.magnet)) {
+      console.log(`⏳ Mengambil metadata .torrent batch sekali di awal (Hemat waktu & bandwidth)...`);
+      try {
+        cachedTorrentPath = await ensureTorrentFile(batchCandidate.magnet, batchMetaDir);
+        if (cachedTorrentPath) {
+          console.log(`✅ Metadata .torrent berhasil disimpan di cache: ${path.basename(cachedTorrentPath)}\n`);
+
+          if (isAll) {
+            try {
+              const fileListOut = execFileSync('aria2c', ['--show-files', cachedTorrentPath], { encoding: 'utf8' });
+              const vids = fileListOut.split('\n').filter(l => /\.(mkv|mp4|webm)$/i.test(l) && !/\b(ncop|nced|pv|preview|cm|menu)\b/i.test(l));
+              if (vids.length > 0) {
+                lastEp = vids.length;
+                console.log(`🔍 [AUTO-DETECT BATCH] Terdeteksi total ${lastEp} file episode video di dalam paket batch.`);
+              }
+            } catch (_) {}
+          }
+        }
+      } catch (metaErr) {
+        console.warn(`⚠️ Pra-unduh metadata batch gagal/timeout (${metaErr.message}). Fallback ke unduh per episode.`);
+      }
+    }
+
+    for (let ep = firstEp; ep <= lastEp; ep++) {
+      if (existingEpisodes.has(ep)) {
+        console.log(`⏩ [SKIP-EXISTING] Episode ${ep} sudah aktif dan tersimpan di database. Melewati download.`);
+        continue;
+      }
+
+      console.log(`\n▶️  [ROLLING LOOP ${ep}/${lastEp}] Memproses Season ${seasonNumber} Episode ${ep}...`);
+      await handleAutoIngestNyaa({
+        anime: animeSlug,
+        ep: String(ep),
+        season: String(seasonNumber),
+        magnet: batchCandidate.magnet,
+        batch: true,
+        mode,
+        torrentFilePath: cachedTorrentPath,
+        'dry-run': isDryRun,
+      });
+      console.log(`🧹 [CLEANUP] Disk storage episode ${ep} berhasil dibersihkan dari runner.`);
+    }
+
+    console.log(`\n🏆 SELURUH SEASON ${seasonNumber} (${firstEp} - ${lastEp}) BERHASIL DIPROSES & DIUNGGAH!`);
+  } finally {
+    // 3. Pastikan metadata batch dihapus dari runner storage
+    try {
+      fs.rmSync(batchMetaDir, { recursive: true, force: true });
+      console.log(`🧹 [CLEANUP] Cache metadata torrent batch telah dihapus: ${batchMetaDir}`);
+    } catch (_) {}
+
+    // Tampilkan sisa ruang penyimpanan di sistem Linux/Colab/GitHub runner
+    if (os.platform() !== 'win32') {
+      try {
+        console.log(`\n📊 Status Kapasitas Ruang Disk Saat Ini:`);
+        const dfOut = execFileSync('df', ['-h', '/tmp'], { encoding: 'utf8' });
+        console.log(dfOut);
+      } catch (_) {}
+    }
+  }
+}
+
+// ==============================================================================
+// COMMAND 3B: MULTI-SELECT EPISODIK (CARI & INGEST EPISODE 1-12/1-24 INDIVIDUAL)
+// Digunakan ketika uploader merilis per episode secara terpisah (single torrents)
+// ==============================================================================
+async function handleMultiSelectEpisodic(options) {
+  const animeSlug = options.anime || options.slug;
+  const seasonNumber = options.season ? parseInt(options.season, 10) : 1;
   const rangeStr = options.range || '1-12';
   const mode = options.mode || 'direct';
   const isDryRun = !!options['dry-run'];
+  const skipExisting = options['skip-existing'] || options.skipExisting || false;
 
   if (!animeSlug) {
     console.error('❌ Parameter --anime <slug> wajib diisi! Contoh: --anime solo-leveling --range 1-12');
     process.exit(1);
   }
 
-  const [startEp, endEp] = rangeStr.split('-').map(n => parseInt(n.trim(), 10));
-  const searchData = await handleSearchNyaa({ anime: animeSlug, mode: 'batch' });
-  const batchCandidate = searchData.recommended || searchData.batch_candidates?.[0];
-
-  if (!batchCandidate) {
-    console.error(`❌ Tidak ditemukan paket torrent Batch di Nyaa.si untuk "${animeSlug}".`);
-    process.exit(1);
+  // Parse episode target: mendukung "1-12", "1-24", atau "1,2,3,4"
+  let targetEpisodes = [];
+  if (rangeStr.includes('-')) {
+    const [startEp, endEp] = rangeStr.split('-').map(n => parseInt(n.trim(), 10));
+    const s = Math.min(startEp || 1, endEp || 12);
+    const e = Math.max(startEp || 1, endEp || 12);
+    for (let i = s; i <= e; i++) targetEpisodes.push(i);
+  } else if (rangeStr.includes(',')) {
+    targetEpisodes = rangeStr.split(',').map(n => parseInt(n.trim(), 10)).filter(n => !isNaN(n));
+  } else {
+    targetEpisodes = [parseInt(rangeStr.trim(), 10) || 1];
   }
-
-  const firstEp = startEp || batchCandidate.batch_range?.start || 1;
-  const lastEp = endEp || batchCandidate.batch_range?.end || 12;
 
   console.log(`\n======================================================================`);
-  console.log(`📦 MEMULAI ROLLING BATCH INGEST: ${animeSlug} (Episode ${firstEp} s/d ${lastEp})`);
-  console.log(`   Torrent Batch: ${batchCandidate.title}`);
-  console.log(`   Storage      : ${STORAGE_DRIVER.toUpperCase()} (${MEDIA_BASE_URL})`);
+  console.log(`🔍 MEMULAI MULTI-SELECT EPISODIK INGEST: ${animeSlug} (Season ${seasonNumber})`);
+  console.log(`   Daftar Episode Target : Ep ${targetEpisodes[0]} s/d Ep ${targetEpisodes[targetEpisodes.length - 1]} (Total ${targetEpisodes.length} episode)`);
+  console.log(`   Metode                : Cari rilis single individual per episode di Nyaa.si`);
+  console.log(`   Storage               : ${STORAGE_DRIVER.toUpperCase()} (${MEDIA_BASE_URL})`);
+  console.log(`   Mode Video            : ${mode.toUpperCase()} (Direct Single-File Fast Ingest)`);
+  console.log(`   Skip Existing         : ${skipExisting ? 'AKTIF (Otomatis lewati episode yang sudah terbit)' : 'NONAKTIF'}`);
   console.log(`======================================================================\n`);
 
-  for (let ep = firstEp; ep <= lastEp; ep++) {
-    console.log(`\n▶️  [ROLLING LOOP ${ep}/${lastEp}] Memproses Episode ${ep}...`);
-    await handleAutoIngestNyaa({
-      anime: animeSlug,
-      ep: String(ep),
-      magnet: batchCandidate.magnet,
-      batch: true,
-      mode,
-      'dry-run': isDryRun,
-    });
+  // Cek episode yang sudah ada jika skip-existing aktif (sesuai season)
+  const existingEpisodes = new Set();
+  if (skipExisting) {
+    try {
+      const checkRes = await fetch(`${WORKER_BASE_URL}/api/v1/anime/${encodeURIComponent(animeSlug)}`);
+      if (checkRes.ok) {
+        const checkJson = await checkRes.json();
+        if (checkJson.data && Array.isArray(checkJson.data.episodes)) {
+          for (const ep of checkJson.data.episodes) {
+            const epSeason = ep.season_number || 1;
+            if (epSeason === seasonNumber) {
+              existingEpisodes.add(ep.episode_number);
+            }
+          }
+          console.log(`ℹ️ [SKIP-EXISTING] Terdeteksi ${existingEpisodes.size} episode Season ${seasonNumber} sudah terdaftar di database D1.`);
+        }
+      }
+    } catch (checkErr) {
+      console.warn(`⚠️ Gagal memeriksa episode existing (${checkErr.message}), proses tetap lanjut.`);
+    }
   }
 
-  console.log(`\n🏆 SELURUH SEASON (${firstEp} - ${lastEp}) BERHASIL DIPROSES & DIUNGGAH!`);
+  let successCount = 0;
+  let skippedCount = 0;
+  let failedCount = 0;
+
+  for (const ep of targetEpisodes) {
+    if (existingEpisodes.has(ep)) {
+      console.log(`⏩ [SKIP-EXISTING] Episode ${ep} (Season ${seasonNumber}) sudah aktif di database D1. Melewati download.`);
+      skippedCount++;
+      continue;
+    }
+
+    console.log(`\n▶️  [MULTI-SELECT EPISODE ${ep}/${targetEpisodes[targetEpisodes.length - 1]}] Mencari rilis single Season ${seasonNumber} & memproses Episode ${ep}...`);
+    try {
+      // Auto-ingest per episode akan mencari single torrent khusus episode ini (mode: 'single')!
+      await handleAutoIngestNyaa({
+        anime: animeSlug,
+        ep: String(ep),
+        season: String(seasonNumber),
+        batch: false, // SINGLE TORRENT PER EPISODE
+        mode,
+        'dry-run': isDryRun,
+      });
+      console.log(`🧹 [CLEANUP] Disk storage episode ${ep} berhasil dibersihkan dari runner.`);
+      successCount++;
+    } catch (epErr) {
+      console.error(`⚠️ Gagal memproses Episode ${ep}: ${epErr.message}`);
+      failedCount++;
+    }
+  }
+
+  console.log(`\n🏆 MULTI-SELECT SELESAI: ${successCount} episode sukses, ${skippedCount} dilewati, ${failedCount} gagal.`);
+  if (os.platform() !== 'win32') {
+    try {
+      console.log(`\n📊 Status Kapasitas Ruang Disk Saat Ini:`);
+      const dfOut = execFileSync('df', ['-h', '/tmp'], { encoding: 'utf8' });
+      console.log(dfOut);
+    } catch (_) {}
+  }
 }
 
 // ==============================================================================
@@ -1095,33 +1714,23 @@ async function handleBatchSeasonRolling(options) {
 // ==============================================================================
 async function handleWorkerDaemon(options) {
   const runOnce = !!options.once;
-  const mode = options.mode || 'direct';
-  const workerNode = options.worker || process.env.WORKER_NODE || 'google-colab';
-  const targetJobId = options.job || options['job-id'] || process.env.JOB_ID || null;
-  const specificSlug = options.anime || options.slug || null;
-  const autoStopEnabled = (process.env.VASTAI_AUTO_STOP || 'false').toLowerCase() === 'true';
+  const mode = options.mode || 'hls';
+  const autoStopEnabled = (process.env.VASTAI_AUTO_STOP || 'true').toLowerCase() === 'true';
   const idleTimeoutSeconds = parseInt(process.env.VASTAI_IDLE_TIMEOUT_SECONDS || '300', 10);
   const pollIntervalSeconds = 15;
   let accumulatedIdleSeconds = 0;
 
   console.log(`\n======================================================================`);
-  console.log(`🤖 CLOUD INGESTION WORKER DAEMON BERJALAN (${workerNode})`);
+  console.log(`🤖 VAST.AI / CLOUD INGESTION WORKER DAEMON BERJALAN`);
   console.log(`   Storage Driver  : ${STORAGE_DRIVER.toUpperCase()} (${MEDIA_BASE_URL})`);
-  console.log(`   Default Mode    : ${mode.toUpperCase()} (Direct Single-File MKV/MP4 Fast Streaming)`);
-  if (targetJobId) console.log(`   Specific Job ID : ${targetJobId}`);
-  if (specificSlug) console.log(`   Filter Slug     : ${specificSlug}`);
+  console.log(`   Transcode Mode  : ${mode.toUpperCase()} (fMP4 Single-File Byte-Range)`);
   console.log(`   Auto-Stop Policy: ${autoStopEnabled ? `AKTIF (${idleTimeoutSeconds}s / ${(idleTimeoutSeconds / 60).toFixed(1)} menit Cooldown)` : 'STANDBY (Non-stop)'}`);
   console.log(`======================================================================\n`);
 
   while (true) {
     let nextJobData = null;
     try {
-      const url = new URL(`${WORKER_BASE_URL}/api/v1/ingestion/jobs/next`);
-      url.searchParams.set('worker', workerNode);
-      if (targetJobId) url.searchParams.set('job_id', targetJobId);
-      if (specificSlug) url.searchParams.set('anime', specificSlug);
-
-      const res = await fetch(url.toString());
+      const res = await fetch(`${WORKER_BASE_URL}/api/v1/ingestion/jobs/next?worker=vastai-gpu`);
       const json = await res.json();
       nextJobData = json.data;
     } catch (fetchErr) {
@@ -1171,8 +1780,7 @@ async function handleWorkerDaemon(options) {
           break;
         }
       } else {
-        const now = new Date().toLocaleTimeString('id-ID');
-        console.log(`[${now}] ⏳ Antrean kosong. Colab Daemon Standby (GPU T4 Siap). Cek antrean lagi dalam ${pollIntervalSeconds}s...`);
+        console.log(`ℹ️  Antrean kosong. Menunggu ${pollIntervalSeconds} detik untuk job baru...`);
       }
 
       await new Promise(r => setTimeout(r, pollIntervalSeconds * 1000));
@@ -1182,43 +1790,39 @@ async function handleWorkerDaemon(options) {
     // JIKA MENEMUKAN JOB: Reset counter idle kembali ke 0 seketika!
     accumulatedIdleSeconds = 0;
     const job = nextJobData;
+    const jobSeason = job.season_number || 1;
 
-    console.log(`\n======================================================================`);
-    console.log(`🔥 [JOB MASUK DARI ADMIN] [${job.id}]: ${job.anime_title || job.anime_slug} - Episode ${job.episode_number}`);
-    console.log(`   Sumber : [${job.source_provider || 'nyaa'}] ${job.source_title || '-'}`);
-
-    // Pipeline AnimeKu didedikasikan 100% untuk Single-File Direct MKV/MP4 Fast Streaming (High-Throughput)
-    let effectiveMode = 'direct';
-
-    console.log(`   Mode   : 📦 SINGLE-FILE VIDEO (Direct MKV/MP4 Fast Streaming)`);
-    console.log(`   Status : Mengunci job dan memulai pemrosesan video + subtitle...`);
-    console.log(`======================================================================\n`);
+    console.log(`\n⚡ MENERIMA JOB [${job.id}]: ${job.anime_title || job.anime_slug} - ${jobSeason > 1 ? `Season ${jobSeason} ` : ''}Episode ${job.episode_number}`);
+    console.log(`   Sumber: [${job.source_provider || 'nyaa'}] ${job.source_title || '-'}`);
+    console.log(`   Status: Mengunci job dan memulai pemrosesan video + subtitle...`);
 
     try {
       await handleAutoIngestNyaa({
         anime: job.anime_slug,
         ep: String(job.episode_number),
+        season: String(jobSeason),
         magnet: job.magnet_or_url,
         batch: job.source_type === 'batch',
-        mode: effectiveMode,
+        mode,
         job_id: job.id,
-        jobData: job,
       });
-      console.log(`\n🎉 Job [${job.id}] SELESAI DENGAN SUKSES!`);
-      console.log(`🔄 Kembali ke mode standby mendengarkan antrean berikutnya...\n`);
+      console.log(`✅ Job [${job.id}] SELESAI DENGAN SUKSES! Memeriksa apakah ada antrean baru yang ditambahkan...`);
     } catch (err) {
-      console.error(`\n❌ Job [${job.id}] GAGAL:`, err.message);
-      try {
-        await fetch(`${WORKER_BASE_URL}/api/v1/ingestion/jobs/${job.id}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            status: 'failed',
-            error_message: err.message,
-          }),
-        });
-      } catch (_) {}
-      console.log(`🔄 Kembali ke mode standby mendengarkan antrean berikutnya...\n`);
+      if (err.isAdminAborted) {
+        console.log(`⏹️ Job [${job.id}] dihentikan sesuai status Admin (${err.message}).`);
+      } else {
+        console.error(`❌ Job [${job.id}] GAGAL:`, err.message);
+        try {
+          await fetch(`${WORKER_BASE_URL}/api/v1/ingestion/jobs/${job.id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              status: 'failed',
+              error_message: err.message,
+            }),
+          });
+        } catch (_) {}
+      }
     }
 
     if (runOnce) break;
@@ -1272,7 +1876,8 @@ async function handleIngestEpisode(options) {
       r2VideoUrl = `${MEDIA_BASE_URL}/${videoKey}`;
     } else {
       const videoBuffer = await getBufferFromPathOrUrl(videoSource);
-      r2VideoUrl = await uploadToStorage(videoKey, videoBuffer);
+      const properTitle = `${anime.title || anime.slug} - Episode ${epNumber}`;
+      r2VideoUrl = await uploadToStorage(videoKey, videoBuffer, null, properTitle, anime.title || anime.slug);
     }
   } else {
     const basePrefix = `${category}/${anime.slug}/ep-${epNumber}`;
@@ -1455,6 +2060,12 @@ async function main() {
       await handleBatchSeasonRolling(options);
       break;
 
+    case 'multi-select':
+    case 'multi':
+    case 'multi-episodes':
+      await handleMultiSelectEpisodic(options);
+      break;
+
     case 'worker-daemon':
     case 'worker':
       await handleWorkerDaemon(options);
@@ -1517,7 +2128,7 @@ PENGGUNAAN:
 
 COMMANDS BARU (NYAA.SI & VAST.AI PIPELINE):
   search         Cari torrent terbaik di Nyaa.si (4-Layer Smart Search & Scoring)
-  auto-ingest    Download dari Nyaa.si (Single/Batch) -> Ekstrak/Smart Translate Sub -> Single-File Video Upload
+  auto-ingest    Download dari Nyaa.si (Single/Batch) -> Ekstrak/Smart Translate Sub -> Multi-Res HLS -> Upload
   batch-season   Rolling Loop 1 Season penuh dari torrent Batch (--range 1-12)
   translate-sub  Terjemahkan subtitle .en.ass/.srt ke .id.ass dengan Animeku Smart Fansub Engine
   worker-daemon  Jalankan daemon pekerja di Vast.ai untuk memproses antrean ingestion_jobs
@@ -1531,11 +2142,11 @@ CONTOH:
   # 1. Cari sumber terbaik di Nyaa.si (Prioritas Sub Indo)
   node backend/scripts/ingest.js search --anime solo-leveling --ep 1
 
-  # 2. Auto-ingest 1 episode dari Nyaa.si (Single-File Direct MKV) + Smart Sub Indo
-  node backend/scripts/ingest.js auto-ingest --anime solo-leveling --ep 1 --mode direct
+  # 2. Auto-ingest 1 episode dari Nyaa.si ke Multi-Res HLS (1080p/720p/480p) + Smart Sub Indo
+  node backend/scripts/ingest.js auto-ingest --anime solo-leveling --ep 1 --mode hls
 
   # 3. Rolling ingest 1 season penuh dari paket Batch
-  node backend/scripts/ingest.js batch-season --anime solo-leveling --range 1-12 --mode direct
+  node backend/scripts/ingest.js batch-season --anime solo-leveling --range 1-12 --mode hls
 
   # 4. Tes Smart Fansub Translator pada file subtitle Inggris
   node backend/scripts/ingest.js translate-sub --in ./ep1.en.ass --out ./ep1.id.ass --category donghua
@@ -1554,6 +2165,10 @@ if (require.main === module) {
 module.exports = {
   uploadToStorage,
   extractAndProcessSubtitleFromVideo,
+  buildMultiResHlsFmp4,
   handleSearchNyaa,
   handleAutoIngestNyaa,
+  handleBatchSeasonRolling,
+  handleMultiSelectEpisodic,
+  handleWorkerDaemon,
 };
