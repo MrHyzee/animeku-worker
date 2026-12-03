@@ -471,10 +471,16 @@ async function translateSubtitleContent(rawContent, options = {}) {
         const startTime = parts[1].trim();
         const endTime = parts[2].trim();
         const styleName = parts[3].trim();
+        const effectName = parts[8].trim();
         const rawText = parts.slice(9).join(',');
 
-        // Jangan terjemahkan baris karaoke/typesetting gambar vektor (\p1)
-        if (/\\p[1-9]/.test(rawText) || !rawText.replace(/\{[^}]*\}/g, '').trim()) {
+        // Jangan terjemahkan baris karaoke/typesetting gambar vektor (\p1), atau style/effect OP/ED/Karaoke
+        if (
+          /\\p[1-9]/.test(rawText) ||
+          !rawText.replace(/\{[^}]*\}/g, '').trim() ||
+          /\b(op|ed|opening|ending|kara|karaoke|kfx|romaji|kanji|fx|credit|staff|logo)\b/i.test(styleName) ||
+          /\b(karaoke|fx|template)\b/i.test(effectName)
+        ) {
           continue;
         }
 
@@ -505,13 +511,24 @@ async function translateSubtitleContent(rawContent, options = {}) {
   const injectedNotes = new Set();
   const extraNoteDialogues = [];
 
-  // Proses per batch
-  const totalBatches = Math.ceil(dialogueEntries.length / batchSize);
-  for (let b = 0; b < dialogueEntries.length; b += batchSize) {
+  // Deduplikasi teks unik (menghindari terjemahan ulang ribuan frame typesetting {\pos}/{\move} yang sama)
+  const uniqueMaskedList = [];
+  const seenMasked = new Set();
+  for (const entry of dialogueEntries) {
+    if (!seenMasked.has(entry.masked)) {
+      seenMasked.add(entry.masked);
+      uniqueMaskedList.push(entry.masked);
+    }
+  }
+  const translatedMap = new Map();
+  console.log(`   🧹 Filter & Deduplikasi: ${dialogueEntries.length} baris dialog/sign -> ${uniqueMaskedList.length} teks unik`);
+
+  // Proses per batch hanya untuk teks unik
+  const totalBatches = Math.ceil(uniqueMaskedList.length / batchSize);
+  for (let b = 0; b < uniqueMaskedList.length; b += batchSize) {
     const batchNo = Math.floor(b / batchSize) + 1;
-    console.log(`   🔄 Smart Translate batch ${batchNo}/${totalBatches} (${Math.min(b + batchSize, dialogueEntries.length)}/${dialogueEntries.length} baris)...`);
-    const chunk = dialogueEntries.slice(b, b + batchSize);
-    const maskedTexts = chunk.map(c => c.masked);
+    console.log(`   🔄 Smart Translate batch ${batchNo}/${totalBatches} (${Math.min(b + batchSize, uniqueMaskedList.length)}/${uniqueMaskedList.length} unik)...`);
+    const maskedTexts = uniqueMaskedList.slice(b, b + batchSize);
 
     // Urutan Auto-Switch: 1. Gemini Multi-Key -> 2. Groq Multi-Key -> 3. Unlimited GTX + Pre-Shield + Polisher
     let translatedChunk = await tryTranslateWithGemini(maskedTexts, persona, contextWindow);
@@ -529,37 +546,39 @@ async function translateSubtitleContent(rawContent, options = {}) {
       }
     }
 
-    // Pacing delay 1.2s antar batch agar tidak memicu burst/rate-limit RPM pada API key
-    if (b + batchSize < dialogueEntries.length) {
-      await new Promise((r) => setTimeout(r, 1200));
+    for (let j = 0; j < maskedTexts.length; j++) {
+      const translatedVal = translatedChunk[j] || maskedTexts[j];
+      translatedMap.set(maskedTexts[j], translatedVal);
+      contextWindow.push(String(translatedVal).replace(/\[\[T\d+\]\]/g, '').replace(/\[\[BR\]\]/gi, ' ').trim());
+      if (contextWindow.length > 10) contextWindow.shift();
     }
 
-    for (let j = 0; j < chunk.length; j++) {
-      const entry = chunk[j];
-      const rawTranslated = translatedChunk[j] || entry.masked;
+    // Pacing delay 1.2s antar batch agar tidak memicu burst/rate-limit RPM pada API key
+    if (b + batchSize < uniqueMaskedList.length) {
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+  }
 
-      // Unmask tag {\...} & \N
-      const unmasked = unmaskAssText(rawTranslated, entry.tags);
+  for (const entry of dialogueEntries) {
+    const rawTranslated = translatedMap.get(entry.masked) || entry.masked;
 
-      // Poles dengan kamus diksi Animeku Smart Fansub & Skill Emphasis
-      const polished = applyAnimekuFansubPolisher(unmasked, entry.rawText, persona);
+    // Unmask tag {\...} & \N
+    const unmasked = unmaskAssText(rawTranslated, entry.tags);
 
-      // Simpan ke context window
-      contextWindow.push(polished.replace(/\{[^}]*\}/g, ''));
-      if (contextWindow.length > 10) contextWindow.shift();
+    // Poles dengan kamus diksi Animeku Smart Fansub & Skill Emphasis
+    const polished = applyAnimekuFansubPolisher(unmasked, entry.rawText, persona);
 
-      // Update baris Dialogue
-      lines[entry.lineIndex] = `${entry.prefix},${polished}`;
+    // Update baris Dialogue
+    lines[entry.lineIndex] = `${entry.prefix},${polished}`;
 
-      // Cek apakah dialog mengandung istilah yang layak diberi [TL Note] di atas layar (maks 1 catatan per baris)
-      for (const noteRule of FANSUB_TL_NOTES) {
-        if (!injectedNotes.has(noteRule.note) && noteRule.trigger.test(entry.rawText)) {
-          injectedNotes.add(noteRule.note);
-          extraNoteDialogues.push(
-            `Dialogue: 1,${entry.startTime},${entry.endTime},AnimekuNote,,0,0,0,,{\\fad(350,350)\\an8}[${noteRule.note}]`
-          );
-          break;
-        }
+    // Cek apakah dialog mengandung istilah yang layak diberi [TL Note] di atas layar (maks 1 catatan per baris)
+    for (const noteRule of FANSUB_TL_NOTES) {
+      if (!injectedNotes.has(noteRule.note) && noteRule.trigger.test(entry.rawText)) {
+        injectedNotes.add(noteRule.note);
+        extraNoteDialogues.push(
+          `Dialogue: 1,${entry.startTime},${entry.endTime},AnimekuNote,,0,0,0,,{\\fad(350,350)\\an8}[${noteRule.note}]`
+        );
+        break;
       }
     }
   }
