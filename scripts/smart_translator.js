@@ -583,8 +583,8 @@ async function translateSubtitleContent(rawContent, options = {}) {
     }
   }
 
-  // Suntikkan Signature Opening Credit "✦ Takarir Resmi oleh Animeku Studio ✦" & Auto TL Notes
-  const signatureLine = `Dialogue: 1,0:00:04.00,0:00:10.50,AnimekuSign,,0,0,0,,{\\fad(600,600)\\an8\\b1}✦ Takarir Resmi oleh Animeku Studio ✦`;
+  // Suntikkan Signature Opening Credit "Diterjemahkan oleh Animeku" & Auto TL Notes
+  const signatureLine = `Dialogue: 1,0:00:04.00,0:00:10.50,AnimekuSign,,0,0,0,,{\\fad(600,600)\\an8}Diterjemahkan oleh Animeku`;
   const eventsHeaderIdx = lines.findIndex(l => l.trim().startsWith('[Events]'));
   if (eventsHeaderIdx !== -1) {
     const insertPos = Math.min(eventsHeaderIdx + 2, lines.length);
@@ -609,7 +609,7 @@ async function translateSubtitleContent(rawContent, options = {}) {
  */
 function injectAnimekuSignatureToExistingAss(rawAssContent) {
   let content = String(rawAssContent || '');
-  if (content.includes('Takarir Resmi oleh Animeku Studio')) return content;
+  if (content.includes('Diterjemahkan oleh Animeku') || content.includes('Takarir Resmi oleh Animeku Studio')) return content;
 
   if (content.includes('[V4+ Styles]') && !content.includes('Style: AnimekuSign')) {
     content = content.replace(
@@ -618,7 +618,7 @@ function injectAnimekuSignatureToExistingAss(rawAssContent) {
     );
   }
 
-  const sig = `Dialogue: 1,0:00:04.00,0:00:10.50,AnimekuSign,,0,0,0,,{\\fad(600,600)\\an8\\b1}✦ Takarir Resmi oleh Animeku Studio ✦`;
+  const sig = `Dialogue: 1,0:00:04.00,0:00:10.50,AnimekuSign,,0,0,0,,{\\fad(600,600)\\an8}Diterjemahkan oleh Animeku`;
   if (content.includes('[Events]')) {
     content = content.replace(/(\[Events\][\s\S]*?Format:[^\n]*\n)/i, `$1${sig}\n`);
   }

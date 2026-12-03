@@ -300,9 +300,18 @@ async function uploadCaptionToBunny(videoGuid, subtitleFilePath, srclang = 'id',
       targetVttPath = path.join(os.tmpdir(), `bunny_cap_${videoGuid}_${srclang}_${Date.now()}.vtt`);
       try {
         execFileSync('ffmpeg', ['-y', '-i', cleanInputPath, targetVttPath], { stdio: 'pipe' });
-        // Deduplikasi cue animasi/karaoke identik beruntun pada .vtt
+        // Bersihkan cue animasi/karaoke per-huruf, durasi 0 detik, dan komentar frame pada .vtt
         const rawVtt = fs.readFileSync(targetVttPath, 'utf8');
         const vttBlocks = rawVtt.split(/\r?\n\r?\n/);
+        const timeLineCounts = new Map();
+        for (const blk of vttBlocks) {
+          const lines = blk.split(/\r?\n/);
+          const tIdx = lines.findIndex((l) => l.includes('-->'));
+          if (tIdx !== -1) {
+            const tl = lines[tIdx].trim();
+            timeLineCounts.set(tl, (timeLineCounts.get(tl) || 0) + 1);
+          }
+        }
         const dedupedBlocks = [];
         let prevBody = '';
         let prevStart = '';
@@ -314,9 +323,20 @@ async function uploadCaptionToBunny(videoGuid, subtitleFilePath, srclang = 'id',
             continue;
           }
           const timeLine = lines[tIdx].trim();
+          const [startPart, endPart] = timeLine.split('-->').map((s) => s.trim().split(/\s+/)[0]);
+          if (startPart && endPart && startPart === endPart) continue; // durasi 0 detik
           const body = lines.slice(tIdx + 1).join('\n').trim();
-          if (!body || /^m\s+\d+\s+\d+\s+[lb]/i.test(body.replace(/<[^>]+>/g, ''))) continue;
-          const startPrefix = timeLine.split('-->')[0].trim().slice(0, 8); // HH:MM:SS
+          const plainBody = body.replace(/<[^>]+>/g, '').trim();
+          if (
+            !plainBody ||
+            /^m\s+\d+\s+\d+\s+[lb]/i.test(plainBody) ||
+            /^\{[^}]*(?:FIRST|LAST)\s+FRAME[^}]*\}$/i.test(plainBody) ||
+            (plainBody.length === 1 && /[a-z0-9]/i.test(plainBody)) ||
+            (plainBody.length <= 3 && (timeLineCounts.get(timeLine) || 0) >= 4)
+          ) {
+            continue;
+          }
+          const startPrefix = startPart.slice(0, 8); // HH:MM:SS
           if (body === prevBody && startPrefix === prevStart) continue;
           prevBody = body;
           prevStart = startPrefix;
