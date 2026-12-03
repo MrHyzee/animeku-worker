@@ -336,8 +336,26 @@ async function uploadCaptionToBunny(videoGuid, subtitleFilePath, srclang = 'id',
   let tempVttCreated = false;
   try {
     if (!subtitleFilePath.toLowerCase().endsWith('.vtt')) {
+      let cleanInputPath = subtitleFilePath;
+      let tempCleanAss = null;
+      if (subtitleFilePath.toLowerCase().endsWith('.ass') || subtitleFilePath.toLowerCase().endsWith('.ssa')) {
+        const rawAss = fs.readFileSync(subtitleFilePath, 'utf8');
+        const cleanedAss = rawAss
+          .split(/\r?\n/)
+          .filter((ln) => !(ln.startsWith('Dialogue:') && /\\p[1-9]/.test(ln)))
+          .join('\n');
+        tempCleanAss = path.join(os.tmpdir(), `bunny_clean_${videoGuid}_${srclang}_${Date.now()}.ass`);
+        fs.writeFileSync(tempCleanAss, cleanedAss, 'utf8');
+        cleanInputPath = tempCleanAss;
+      }
       targetVttPath = path.join(os.tmpdir(), `bunny_cap_${videoGuid}_${srclang}_${Date.now()}.vtt`);
-      execFileSync('ffmpeg', ['-y', '-i', subtitleFilePath, targetVttPath], { stdio: 'pipe' });
+      try {
+        execFileSync('ffmpeg', ['-y', '-i', cleanInputPath, targetVttPath], { stdio: 'pipe' });
+      } finally {
+        if (tempCleanAss && fs.existsSync(tempCleanAss)) {
+          try { fs.unlinkSync(tempCleanAss); } catch (_) {}
+        }
+      }
       tempVttCreated = true;
     }
 
@@ -590,24 +608,40 @@ async function extractAndProcessSubtitleFromVideo(videoFilePath, {
     return { hasSubIndo: false, subType: 'embedded', subIndoPath: null, subEngPath: null };
   }
 
-  // Cari track Bahasa Indonesia (ind / id / may / title "indonesian")
-  let indoStream = null;
-  let engStream = null;
-
-  for (const s of streams) {
-    const lang = (s.tags?.language || '').toLowerCase();
+  // Cari track terbaik Bahasa Indonesia & Bahasa Inggris (Hindari "Signs & Songs" / "Forced" jika ada "Full Subtitles")
+  const scoreSubStream = (s) => {
     const title = (s.tags?.title || '').toLowerCase();
+    const codec = (s.codec_name || '').toLowerCase();
+    let score = 0;
+    if (codec === 'ass' || codec === 'ssa' || codec === 'subrip' || codec === 'srt' || codec === 'webvtt') score += 20;
+    if (codec.includes('pgs') || codec.includes('dvd') || codec.includes('bitmap')) score -= 200;
+    if (/\b(signs?|songs?|s&s|karaoke|forced|commentary|lyrics?)\b/i.test(title)) score -= 100;
+    if (/\b(full|dialogue|dialog|complete|main|subtitles?)\b/i.test(title) && !/\b(signs?|songs?|forced)\b/i.test(title)) score += 50;
+    if (s.disposition?.default === 1 && !/\b(signs?|songs?|forced)\b/i.test(title)) score += 10;
+    return score;
+  };
 
-    if (!indoStream && (lang === 'ind' || lang === 'id' || lang === 'may' || title.includes('indonesi') || title.includes('indo'))) {
-      indoStream = s;
-    }
-    if (!engStream && (lang === 'eng' || lang === 'en' || title.includes('english'))) {
-      engStream = s;
-    }
-  }
+  const indoCandidates = streams
+    .filter((s) => {
+      const lang = (s.tags?.language || '').toLowerCase();
+      const title = (s.tags?.title || '').toLowerCase();
+      return lang === 'ind' || lang === 'id' || lang === 'may' || title.includes('indonesi') || title.includes('indo');
+    })
+    .sort((a, b) => scoreSubStream(b) - scoreSubStream(a));
+
+  const engCandidates = streams
+    .filter((s) => {
+      const lang = (s.tags?.language || '').toLowerCase();
+      const title = (s.tags?.title || '').toLowerCase();
+      return lang === 'eng' || lang === 'en' || title.includes('english');
+    })
+    .sort((a, b) => scoreSubStream(b) - scoreSubStream(a));
+
+  const indoStream = indoCandidates[0] || null;
+  let engStream = engCandidates[0] || null;
 
   if (!engStream && !indoStream) {
-    engStream = streams[0];
+    engStream = [...streams].sort((a, b) => scoreSubStream(b) - scoreSubStream(a))[0];
   }
 
   const outIndoPath = path.join(workDir, `ep-${epNumber}.id.ass`);
