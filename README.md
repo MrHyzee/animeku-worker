@@ -1,2 +1,2 @@
 # animeku-worker
-empety
+empty
